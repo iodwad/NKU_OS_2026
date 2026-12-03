@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# LAB5 Challenge (2412565): COW state model
 """Abstract generation/ownership invariants; not an exploit or a Linux reproducer."""
 from dataclasses import dataclass
 

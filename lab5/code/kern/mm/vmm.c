@@ -202,7 +202,7 @@ out:
     return ret;
 }
 
-//lab5 function3 YOUR CODE
+// LAB5 function3 (2412565): dup_mmap
 
 int
 dup_mmap(struct mm_struct *to, struct mm_struct *from) {
@@ -396,6 +396,7 @@ user_mem_check(struct mm_struct *mm, uintptr_t addr, size_t len, bool write) {
 }
 
 volatile unsigned int pgfault_num=0;
+// LAB5 Challenge (2412565): resolve COW write faults
 static int
 cow_resolve_write(struct mm_struct *mm, uintptr_t addr, bool force_oom) {
     bool flag;
@@ -458,6 +459,7 @@ do_pgfault(struct mm_struct *mm, uint_t error_code, uintptr_t addr) {
     }
     // A present page with an incompatible permission is not a swap entry.
     if (*ptep & PTE_V) {
+        // LAB5 Challenge (2412565): handle write-protected COW pages
         if (write && (*ptep & PTE_COW))
             return cow_resolve_write(mm, addr, 0);
         return -E_INVAL;
@@ -465,6 +467,7 @@ do_pgfault(struct mm_struct *mm, uint_t error_code, uintptr_t addr) {
     return -E_INVAL;
 }
 
+// LAB5 Challenge (2412565): COW self-test
 void
 cow_selftest(void) {
 #if LAB5_COW

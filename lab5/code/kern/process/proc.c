@@ -355,7 +355,7 @@ put_pgdir(struct mm_struct *mm)
     free_page(kva2page(mm->pgdir));
 }
 
-//lab5 function3 YOUR CODE update copy_mm
+// LAB5 function3 (2412565): update copy_mm
 
 static int
 copy_mm(uint32_t clone_flags, struct proc_struct *proc) {
@@ -400,6 +400,7 @@ bad_mm:
     return ret;
 }
 
+// LAB5 function3 (2412565): child execution context
 static void
 copy_thread(struct proc_struct *proc, uintptr_t esp, struct trapframe *tf) {
     proc->tf = (struct trapframe *)(proc->kstack + KSTACKSIZE) - 1;
@@ -452,6 +453,7 @@ copy_thread(struct proc_struct *proc, uintptr_t esp, struct trapframe *tf) {
 
 
 
+// LAB5 function3 (2412565): process duplication
 int
 do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf) {
     int ret = -E_NO_FREE_PROC;
@@ -530,6 +532,7 @@ bad_fork_cleanup_proc:
     goto fork_out;
 }
 
+// LAB5 function4 (2412565): exit and resource release
 int
 do_exit(int error_code) {
     if (current == idleproc) {
@@ -807,6 +810,7 @@ do_execve(const char *name, size_t len, unsigned char *binary, size_t size) {
     return 0;
 }
 
+// LAB5 function4 (2412565): yield
 int
 do_yield(void) {
     current->need_resched = 1;
@@ -875,6 +879,7 @@ do_wait(int pid, int *code_store) {
     }
 }
 
+// LAB5 function4 (2412565): terminate process
 int
 do_kill(int pid) {
     bool intr_flag;

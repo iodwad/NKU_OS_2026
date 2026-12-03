@@ -1,3 +1,4 @@
+// LAB5 function3 (2412565): fork isolation test
 #include <ulib.h>
 #include <stdio.h>
 static volatile int shared_value = 17;

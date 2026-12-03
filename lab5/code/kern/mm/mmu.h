@@ -79,6 +79,7 @@
 #define PTE_A 0x040    // Accessed
 #define PTE_D 0x080    // Dirty
 #define PTE_SOFT 0x300 // Reserved for Software
+// LAB5 Challenge (2412565): COW software flag
 #define PTE_COW 0x100 // RSW bit 8: originally writable, shared read-only
 #ifndef LAB5_COW
 #define LAB5_COW 1

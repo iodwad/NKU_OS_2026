@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# LAB5 GDB branch task (2412565)
 # Actual dual GDB: native x86-64 GDB debugs QEMU; guest GDB debugs RV64 uCore.
 set -euo pipefail
 cd "$(dirname "$0")/.."

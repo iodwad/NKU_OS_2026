@@ -313,7 +313,7 @@ void unmap_range(pde_t *pgdir, uintptr_t start, uintptr_t end)
 void exit_range(pde_t *pgdir, uintptr_t start, uintptr_t end) {
     assert(start % PGSIZE == 0 && end % PGSIZE == 0);
     assert(USER_ACCESS(start, end));
-    // LAB5: release empty Sv39 leaf tables, then their empty parents.
+    // LAB5 function3 (2412565): release empty Sv39 page tables.
     uintptr_t span = (uintptr_t)PTSIZE * NPTEENTRY;
     for (uintptr_t va = ROUNDDOWN(start, span); va < end; va += span) {
         pde_t *root = &pgdir[PDX1(va)];
@@ -347,7 +347,7 @@ void exit_range(pde_t *pgdir, uintptr_t start, uintptr_t end) {
 }
 
 
-//lab5 function3 YOUR CODE
+// LAB5 function3 (2412565): copy_range
 
 int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end,
                bool share) {
@@ -362,6 +362,7 @@ int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end,
         if (!(*src & PTE_U) || !(*src & (PTE_R | PTE_X))) return -E_INVAL;
         uint32_t perm = *src & (PTE_USER | PTE_COW);
         struct Page *page = pte2page(*src);
+        // LAB5 Challenge (2412565): copy-on-write sharing
         if (share) {
             // Parent mm is locked by copy_mm. Single-hart interrupt protection
             // covers both the new reference and removal of the old write right.
