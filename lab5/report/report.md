@@ -6,8 +6,8 @@
 |---|---|
 | 实验名称 | Lab5:用户程序 |
 | 小组成员 | 张宸笛号—2412565、朱泽帅—2411560、马梓涵—2413902 |
-| 实验实现完成日期 | |
-| 实验报告更新日期 | 2026-12-02 |
+| 实验实现完成日期 | 2026-12-03（官方代码迁移及验证） |
+| 实验报告更新日期 | 2026-12-03 |
 
 ### 小组分工
 
@@ -52,6 +52,12 @@
 实验使用 Windows 下的 WSL2 Ubuntu 22.04 环境，面向 RISC-V RV64 架构进行交叉编译。主要工具包括 `riscv64-unknown-elf-gcc 10.2.0`、GNU Make、QEMU 6.2.0 和 `gdb-multiarch 12.1`。内核在 QEMU 的 `virt` 机器上运行，使用默认 OpenSBI 固件，页表采用 Sv39 分页模式。代码通过 VS Code 查阅和编辑，使用 Git 和 GitHub 的 `lab5` 分支进行版本管理。
 
 用户程序由交叉工具链编译为 ELF，再作为数据链接到内核镜像中。运行时，内核从镜像中取得程序内容，按照 ELF 程序头建立用户地址空间。本实验不依赖文件系统按路径读取可执行文件。
+
+### 课程原始代码与评分基准
+
+最终提交基于课程发布的 Lab5 原始 ZIP（解压目录 lab5_new），而不是早期用于独立调试的公开 uCore 模板。原始 ZIP SHA-256 为 `4dd863d539fc70eb6df24eaab2b45cda7cbf9c7d47817fbee20bda4926b42ae2`。保留课程 Makefile 的 grade 流程（复制到临时目录、注入测试、编译和评分）及原版 grade.sh、inject.py、test_lab5.c、test_lab5.h；课程原有用户测试源码也保持字节一致。见[校验记录](./validation/official2026/official-source-verification.json)。
+
+迁移中沿用 Lab4 的 DTB 内存发现和物理页分配实现，并按官方接口统一使用 `pgdir`、`boot_pgdir_pa`、`boot_pgdir_va`、`lsatp`。QEMU 启动兼容层只将课程旧式 loader 启动参数转换为本机适用的 -kernel 参数，其他命令行参数直接转发；不读写评分数据。GDB 工具选择允许使用本机 gdb-multiarch。官方断言与评分规则均未修改。
 
 ### AI 工具使用情况
 
@@ -135,7 +141,7 @@ COW 的思路是先共享，等确实需要写入时再复制。`fork` 后，父
 
 ### 4.1 系统调用与异常返回
 
-以下 4.1.1–4.1.4 保留模块一首次提交（004d675）的实现记录；最终联调修改见 4.1.5。
+以下描述模块一的实现、历史迭代及最终联调。早期公开模板的记录只用于解释问题来源，最终评分和运行结果以第五部分官方版本验证为准。
 
 **负责人　朱泽帅（2411560）**
 
@@ -156,7 +162,7 @@ COW 的思路是先共享，等确实需要写入时再复制。`fork` 后，父
 
 原用户库用可变参数实现统一入口，每次固定取五个参数。`getpid()` 没有实参，`putc` 只传一个字符，继续调用 `va_arg` 会读取调用者没有传入的参数。原汇编还用 `sd` 把八字节寄存器写入四字节的 `int ret`，写入范围超出了变量。我们把内部入口改为五个固定宽度的参数，由各用户封装将未用位置填零。`a0` 用读写约束 `"+r"` 声明，进入汇编时提供编号，退出时直接取回结果，再转为用户接口约定的 `int`。[用户库实现](../code/user/libs/syscall.c)
 
-内核原来先把 `tf->gpr.a0` 赋给 `int num` 再检查范围。这在 RV64 上会丢掉高 32 位。例如 `(1ULL << 32) | SYS_getpid` 的低位正好是 18，截断后就会误入 `getpid`。现在用 `uintptr_t` 检查完整编号，先判范围，再判对应表项，最后才调用函数指针。表外编号返回 `-E_INVAL`（−3），表内预留但尚未注册的编号返回 `-E_UNIMP`（−20）。两种错误都经 `a0` 返回，调用者还可以发起下一次请求。[内核分发器](../code/kern/syscall/syscall.c) · [编号定义](../code/libs/unistd.h)
+内核原来先把 `tf->gpr.a0` 赋给 `int num` 再检查范围。这在 RV64 上会丢掉高 32 位。例如 `(1ULL << 32) | SYS_getpid` 的低位正好是 18，截断后就会误入 `getpid`。现在用 `uintptr_t` 检查完整编号，先判范围，再判对应表项，最后才调用函数指针。表外编号返回 `-E_INVAL`（−3），表内预留但尚未注册的编号也返回 `-E_INVAL`（−3），符合官方注入测试对编号 0 的明确约定。两种错误都经 `a0` 返回，调用者还可以发起下一次请求。[内核分发器](../code/kern/syscall/syscall.c) · [编号定义](../code/libs/unistd.h)
 
 分发器的两次检查顺序如下。先排除表外编号，下一行对 `syscalls[num]` 的访问才有定义。
 
@@ -167,7 +173,7 @@ if (num >= NUM_SYSCALLS) {
     return;
 }
 if (syscalls[num] == NULL) {
-    tf->gpr.a0 = -E_UNIMP;
+    tf->gpr.a0 = -E_INVAL;
     return;
 }
 ```
@@ -181,14 +187,14 @@ if (syscalls[num] == NULL) {
 | `sys_exit` | 1 | 将 `arg[0]` 转成退出码交给 `do_exit()`。正常退出后，调用进程的用户代码不再继续。 |
 | `sys_fork` | 2 | 调用 `do_fork(0, tf->gpr.sp, tf)`。保存的 `sp` 指向父进程用户栈，后续由进程层为子进程准备现场和地址空间。 |
 | `sys_wait` | 3 | 将 PID 和可选退出码指针交给 `do_wait()`。`wait()` 传 `0, NULL`，表示等待任一子进程；`waitpid()` 可指定 PID。非空指针由 `do_wait()` 在当前地址空间检查一个 `int` 的可写范围。 |
-| `sys_exec` | 4 | 接收名称、名称长度、映像地址和大小。内核启动路径可进入 `do_execve()`；来自 U 态的请求先检查两个缓冲区的可读范围，检查失败返回 −3，通过后当前返回 −20。 |
+| `sys_exec` | 4 | 接收名称、名称长度、映像地址和大小。内核启动及 U 态请求均由 `do_execve()` 处理；验证名称和 ELF 缓冲区，成功替换进程映像，失败保留旧映像。 |
 | `sys_yield` | 10 | `do_yield()` 设置 `need_resched`。返回用户态前由 `trap()` 检查此标志并调用调度器。 |
 | `sys_kill` | 12 | 把目标 PID 交给 `do_kill()`。进程层设置退出标志，并在目标处于可中断等待时将其唤醒。 |
 | `sys_getpid` | 18 | 读取并返回 `current->pid`。 |
 | `sys_putc` | 30 | 对 `arg[0]` 调用一次 `cputchar()`，然后返回 0。用户态 `cprintf()` 格式化出的字符经此路径输出。 |
-| `sys_pgdir` | 31 | 当前内核只有页表打印函数的声明，处理函数返回 −20；此版本尚无页表输出。 |
+| `sys_pgdir` | 31 | 遍历当前进程有效用户页表项并打印虚拟地址和权限，成功返回 0。 |
 
-用户态 `exec` 有一个比“地址可读”更严格的条件。当前 `do_execve()` 在调用 `load_icode(binary, size)` 前先切走旧页表，旧地址空间的最后一个引用被释放时还会回收映射。即使在系统调用入口验证过 `binary`，之后也不能再按原用户地址读取 ELF。要支持用户发起的程序替换，装载器需要在旧映射有效期间取得所需内容，或在旧映射仍有效时构建新映像，同时检查 ELF 各段是否落在输入缓冲区内。[进程与装载代码](../code/kern/process/proc.c)
+用户态 `exec` 有一个比“地址可读”更严格的条件。早期实现的 `do_execve()` 在调用 `load_icode(binary, size)` 前先切走旧页表，旧地址空间的最后一个引用被释放时还会回收映射。即使在系统调用入口验证过 `binary`，之后也不能再按原用户地址读取 ELF。要支持用户发起的程序替换，装载器需要在旧映射有效期间取得所需内容，或在旧映射仍有效时构建新映像，同时检查 ELF 各段是否落在输入缓冲区内。[进程与装载代码](../code/kern/process/proc.c)
 
 首次启动走另一条入口。此时 `user_main()` 仍是内核线程，传入的是内核镜像中的 ELF。`kernel_execve()` 用 RV64 寄存器传递完整地址，在 `a0` 放 `SYS_exec`，在 `a7` 放断点处理分支识别的标记 10，随后执行 `ebreak`。我们用 `.option norvc` 固定该指令为四字节，与断点分支的 `epc += 4` 一致。因此启动日志里紧跟 `kernel_execve` 的 `Breakpoint` 有明确来源；进入 U 态后，程序通过 `ecall` 发起日常系统调用。
 
@@ -219,7 +225,7 @@ if (syscalls[num] == NULL) {
 | `init_main()` | 创建执行 `user_main()` 的线程，等待子进程结束，并检查收尾状态。 |
 | `user_main()` | 通过 `KERNEL_EXECVE` 或 `KERNEL_EXECVE2` 选择镜像中的用户 ELF。 |
 | `kernel_execve()` | 按现有寄存器约定触发 `ebreak`，让执行请求进入系统调用和 Trap 返回路径。 |
-| `do_execve()` | 检查参数、保存名称，放弃旧地址空间，再装载新程序。 |
+| `do_execve()` | 检查参数、保存名称，先构造新映像，再切换并回收旧地址空间。 |
 | `load_icode()` | 检查 ELF，建立用户地址空间，装入各段、准备用户栈和用户态返回现场。 |
 | `do_wait()` | 等待指定或任意子进程，取得退出码并回收僵尸进程的剩余资源。 |
 
@@ -244,9 +250,9 @@ proc_init() 创建执行 init_main() 的内核线程
 
 #### 4.2.2 ELF 装载、用户栈与首次返回现场
 
-`do_execve()` 首先检查参数，并将进程名称保存到内核局部数组中。放弃旧地址空间前，要先切换到启动页表，同时将 `current->cr3` 更新为 `boot_cr3`，避免继续使用已经回收的页表。如果旧 `mm` 还有其他引用，只减少引用；最后一个引用消失时，才调用原有接口回收地址空间。
+`do_execve()` 首先检查参数，并将进程名称保存到内核局部数组中。最终实现先保存名称并完整构造新地址空间，提交时通过 `lsatp()` 切换页表并更新 `current->pgdir`，最后释放旧地址空间的引用，避免使用已释放页表。如果旧 `mm` 还有其他引用，只减少引用；最后一个引用消失时，才调用原有接口回收地址空间。
 
-程序映像本身也必须在旧地址空间释放后仍然有效。本次实现接收持续有效的内核 ELF 镜像，并拒绝会随旧用户映射失效的 ELF 指针。用户缓冲区形式的 `exec` 尚未扩展，这与系统调用层当前返回 `-E_UNIMP` 的约定一致。`exec` 替换的是当前进程的程序映像，不分配新的 PID。
+程序映像本身也必须在旧地址空间释放后仍然有效。内核 ELF 镜像可直接使用；用户缓冲区形式的 ELF 则先复制到内核私有暂存页中，再装载新映像。无效输入或装载失败不会提前破坏旧映像。`exec` 替换的是当前进程的程序映像，不分配新的 PID。
 
 `load_icode()` 先检查输入，再创建新的 `mm` 和页表。检查包括 ELF64 小端格式、RISC-V 架构、程序头表范围、段内容范围，以及 `p_filesz <= p_memsz` 等条件。计算地址和长度时还要防止溢出，入口必须位于可执行的可装载段内。本装载器面向课程中的静态用户 ELF，拒绝按页重叠的 LOAD 段，并为用户栈保留独立区间。
 
@@ -278,9 +284,9 @@ tf->epc = elf.e_entry;
 tf->status = (status | SSTATUS_SPIE) & ~(SSTATUS_SPP | SSTATUS_SIE);
 ```
 
-`sp` 决定用户栈位置，`epc` 决定从哪里取指，SPP 为 0 则决定 `sret` 返回 U 态。SPIE 置一，并在恢复前保持 SIE 关闭，使返回时的中断状态符合约定。新地址空间完整建立后，才在中断保护下更新 `current->mm`、`current->cr3` 和 `satp`，随后执行 `sfence.vma` 和 `fence.i`，分别同步地址转换和新装入的指令内容。
+`sp` 决定用户栈位置，`epc` 决定从哪里取指，SPP 为 0 则决定 `sret` 返回 U 态。SPIE 置一，并在恢复前保持 SIE 关闭，使返回时的中断状态符合约定。新地址空间完整建立后，才在中断保护下更新 `current->mm`、`current->pgdir` 和 `satp`，随后执行 `sfence.vma` 和 `fence.i`，分别同步地址转换和新装入的指令内容。
 
-装载失败时，新增的内部辅助函数 `load_icode_cleanup()` 只回收本装载器创建的用户映射、末级与中间级页表、根页表和 `mm`，保留共享的内核映射。它也处理“中间页表已分配，但目标数据页尚未成功映射”的情况，避免只遍历有效数据映射而漏掉页表页。如果 `do_execve()` 已经放弃旧映像，新程序又装载失败，就进入退出流程，不能返回已失效的旧用户现场。
+装载失败时，新增的内部辅助函数 `load_icode_cleanup()` 只回收本装载器创建的用户映射、末级与中间级页表、根页表和 `mm`，保留共享的内核映射。它也处理“中间页表已分配，但目标数据页尚未成功映射”的情况，避免只遍历有效数据映射而漏掉页表页。最终事务式实现仅在新映像成功建立后才提交切换，装载失败时旧映像和返回现场仍有效。
 
 #### 4.2.3 等待子进程与启动收尾
 
@@ -290,7 +296,7 @@ tf->status = (status | SSTATUS_SPIE) & ~(SSTATUS_SPP | SSTATUS_SIE);
 
 找到僵尸子进程后，父进程才将它从 PID 哈希表、进程链表和亲属关系中移除，并释放其内核栈和 PCB。用户地址空间由退出路径处理，`do_wait()` 不重复回收。没有符合条件的子进程时返回 `-E_BAD_PROC`，所以重复等待同一个已回收的子进程也会得到错误返回。
 
-`init_main()` 在等待结束后检查子进程关系、进程数量和链表，并比较创建前后的空闲物理页数量。代码保留了堆分配统计比较，但当前 `kallocated()` 固定返回 0，这项比较本身不能证明堆资源已全部回收。
+`init_main()` 在等待结束后检查子进程关系、进程数量和链表，并比较创建前后的空闲物理页数量。最终版本还比较真实的 kallocated 活跃分配字节数，结合空闲物理页统计检查资源是否回归初值。
 
 #### 4.2.4 四段式提示词与实现核查
 
@@ -312,7 +318,7 @@ tf->status = (status | SSTATUS_SPIE) & ~(SSTATUS_SPP | SSTATUS_SIE);
 
 #### 4.2.5 本次验证结果与后续对接
 
-本节验证针对补齐后的代码，与第五部分保留的早期系统调用测试记录分开说明。完整工程可以编译、链接，`proc.c` 也通过了 `-Wall -Werror` 的独立 RV64 编译。隔离测试从实际函数体提取代码，检查非页对齐段、跨页复制、纯 BSS、页面权限、用户栈和 Trap Frame；对 18 个内存分配位置分别注入失败，确认回收后没有遗留模拟资源。等待测试覆盖指定 PID、任意子进程、重复等待、睡眠唤醒和退出码。这些测试启用了 AddressSanitizer 和 UndefinedBehaviorSanitizer，但特权操作使用模拟接口，首次进入 U 态仍需要 QEMU 验证。
+本节为早期公开模板的阶段性验证记录，不代表最终官方版本状态。完整工程可以编译、链接，`proc.c` 也通过了 `-Wall -Werror` 的独立 RV64 编译。隔离测试从实际函数体提取代码，检查非页对齐段、跨页复制、纯 BSS、页面权限、用户栈和 Trap Frame；对 18 个内存分配位置分别注入失败，确认回收后没有遗留模拟资源。等待测试覆盖指定 PID、任意子进程、重复等待、睡眠唤醒和退出码。这些测试启用了 AddressSanitizer 和 UndefinedBehaviorSanitizer，但特权操作使用模拟接口，首次进入 U 态仍需要 QEMU 验证。
 
 在独立测试目录选择 `hello` 后，以 `-kernel bin/ucore.img` 启动 QEMU，没有通过 GDB 手工填写用户现场，得到以下输出：
 
@@ -327,7 +333,7 @@ all user-mode processes have quit.
 
 这说明程序装载、首次进入 U 态和基本退出等待路径已经运行。但这次启动随后停在空闲物理页数量比较的断言上，尚不能认为资源检查全部通过。检查发现，现有公共 `exit_range()` 直接释放根项指向的中间页表，没有逐个回收 Sv39 末级页表，这部分需要继续对接；本节的失败清理辅助函数只用于装载失败，不替代正常退出的公共回收接口。
 
-默认的 `exit` 用例可以打印父子进程信息，但在 fork 后出现加载页故障和取指页故障。当前 `copy_range()` 仍留有未补齐的复制位置，需要完成进程复制部分后继续检查。因而本次结果是第一个用户程序已能独立启动，完整的复制、退出及物理页回收仍需合并后联调。
+默认的 `exit` 用例可以打印父子进程信息，但在 fork 后出现加载页故障和取指页故障。当时 `copy_range()` 仍留有未补齐的复制位置，需要完成进程复制部分后继续检查。因而本次结果是第一个用户程序已能独立启动，完整的复制、退出及物理页回收仍需合并后联调。
 
 #### 4.2.6 联调后状态
 
@@ -368,7 +374,7 @@ sys_fork → do_fork → alloc_proc → setup_kstack
 
 首次测试 fork_isolation 和 exec_image 已通过，但 32 子进程的 forktest、31 节点的 forktree 在打印用户输出后仍触发资源断言。进一步检查发现旧 SLOB 不归还完全空闲的后备页，kallocated 也固定返回 0。我们修正同页合并和整页归还、连续页申请的向上取整，并记录真实的活跃分配大小。复测两个用例和 init 的资源数量断言均通过。没有删除内存检查。
 
-[普通复制、进程树与等待复测](./validation/baseline-recheck/status.tsv)；[父子独立性测试源码](../code/user/fork_isolation.c)。
+[普通复制、进程树与等待复测](./validation/official2026/baseline/status.tsv)；[父子独立性测试源码](../code/user/fork_isolation.c)。
 
 ### 4.4 进程退出、让出与终止
 
@@ -378,12 +384,12 @@ sys_fork → do_fork → alloc_proc → setup_kstack
 
 | 操作 | 关键状态变化 | 资源处理 |
 |---|---|---|
-| do_exit | RUNNABLE → ZOMBIE | 先切换到内核页表并同步 cr3/mm；最后一个 mm 引用才回收地址空间；保存退出码，唤醒父进程。 |
+| do_exit | RUNNABLE → ZOMBIE | 先切换到内核页表并同步 pgdir/mm；最后一个 mm 引用才回收地址空间；保存退出码，唤醒父进程。 |
 | do_yield | RUNNABLE 保持不变 | 设置 need_resched，在 Trap 返回前由 schedule 选择下一进程。 |
 | do_kill | 设置 PF_EXITING | 在临界区查找目标，拒绝无效、受保护和僵尸进程；可中断睡眠者被唤醒，目标自行进入退出路径。 |
 | do_wait | 有活子进程时 SLEEPING，唤醒后重新检查 | 找到僵尸才写回退出码、移除关系和哈希项，最后释放其 PCB 和内核栈。 |
 
-退出时父进程若在 WT_CHILD 等待则唤醒；退出进程的子进程交给 initproc，已成僵尸的被收养子进程可通知 initproc。当前运行进程不能自行释放正在使用的内核栈，因此 do_exit 与 do_wait 的职责不能混淆。idleproc 和 initproc 不允许被普通 kill 销毁。所有子进程结束后 init 保留为等待中的系统进程，而不是从内核入口返回后错误地调用 do_exit。
+退出时父进程若在 WT_CHILD 等待则唤醒；退出进程的子进程交给 initproc，已成僵尸的被收养子进程可通知 initproc。当前运行进程不能自行释放正在使用的内核栈，因此 do_exit 与 do_wait 的职责不能混淆。idleproc 和 initproc 不允许被普通 kill 销毁。所有子进程结束后，init 先完成内存与链表断言；普通运行保留为等待中的系统进程，官方 DEBUG_GRADE 模式在断言通过并输出内存检查标记后调用 SBI shutdown，结束本次模拟器运行。
 
 #### 4.4.2 异常处理与同步
 
@@ -396,74 +402,74 @@ sys_fork → do_fork → alloc_proc → setup_kstack
 
 ## 五、测试与验证
 
-5.1–5.3 是模块一早期独立测试记录（004d675），不是最终版状态；最终无人工寄存器修补的回归见 5.4。
+### 5.1 课程官方评分（最终验收）
 
-### 5.1 编译与首次启动
-
-在 `lab5/code` 下执行 `make`，退出码为 0，生成 `bin/kernel`、`bin/ucore.img` 和 15 个用户 ELF。编译器仍报告 `kmalloc.c` 的指针类型警告、`load_icode()` 中 `page` 可能未初始化，以及 `testbss.c` 的数组边界警告。
-
-| 运行方式 | 实际观察 |
-|---|---|
-| `timeout 4s make qemu` | 本机串口停在 OpenSBI，超时退出 124，尚未观察到用户程序。 |
-| `timeout 5s qemu-system-riscv64 -machine virt -nographic -bios default -kernel bin/ucore.img` | 内核完成启动自检并进入 `kernel_execve`，之后反复输出 `Instruction page fault`，超时退出 124。 |
-
-`load_icode()` 已经清零当前 trapframe，而留给模块二填写的用户栈指针、返回地址和状态字仍为零。为单独检验模块一，我们用 `make build-<用例名>` 选择用户程序，用 GDB 在首次进入 `__trapret`、保存的 `epc` 为 0 时停下，只补入这三个字段，随后继续运行。入口地址从当次用户 ELF 的头部读取。以 `waitkill` 的调试记录为例：
-
-```text
-Before fixture: sp=0 sstatus=0 epc=0
-Fixture U-mode context: sp=0x80000000 sstatus=0x40020 epc=0x800020
-```
-
-下面的结果均在这个启动条件下取得。此后用户程序执行的 `ecall`、内核分发和 `sret` 均由 QEMU 中的实际指令完成。首次用户现场能否由内核独立建立，需要在模块二完成后从原始启动路径复测。
-
-### 5.2 系统调用边界
-
-独立用例按顺序检查 14 个返回值，全部符合预期，串口最终输出 `syscall boundary pass.`。其中用于 `exec` 的可读缓冲区只包含测试字节，检验的是参数与返回约定，不涉及成功执行 ELF。
-
-| 检查项 | 项数 | 实测返回 |
-|---|---:|---|
-| 表外编号 `32`、全 1 的编号、仅低 32 位等于 `SYS_getpid` 的编号 | 3 | 均为 −3 |
-| 表内空项 `SYS_clone`；已注册但缺少打印实现的 `SYS_pgdir` | 2 | 均为 −20，两条请求分别经过空表项检查和已注册的处理函数 |
-| `wait` 传不可写地址；无子进程时传 `NULL`；`kill(-1)` | 3 | 依次为 −3、−2（`-E_BAD_PROC`）、−3 |
-| `exec` 传空名称、空映像、极大长度；名称和映像区间均可读 | 4 | 前三项为 −3，最后一项为 −20 |
-| `yield()`、`getpid()` | 2 | 依次为 0、2，PID 与同一进程先前读到的值一致 |
-
-### 5.3 用户程序运行结果
-
-| 用例 | 串口或 GDB 的观察 | 能确认的行为 |
-|---|---|---|
-| `hello` | 输出 `Hello world!!.`、`I am process 2.` 和 `hello pass.` | 能从 U 态输出字符、取得 PID 并继续运行。 |
-| `yield` | PID 2 依次输出第 0 至 4 轮，最后输出 `yield pass.` | 发出让出请求后该进程还能继续执行；这份输出没有记录每次调度选中的进程。 |
-| `badarg` | 输出 `fork ok.`、`badarg pass.` | 不可写的退出码地址被拒绝，后续使用合法地址能回收子进程并读取退出码。 |
-| `forktest` | 有 32 条子进程输出，最后出现 `forktest pass.` | 覆盖本用例中的父子返回和等待回收；父子写同一虚拟地址后的隔离需要单独测试。 |
-| `pgdir` | 用户程序打印 `pgdir pass.`；直接检查 `sys_pgdir()` 得到 −20 | 用户程序忽略了返回值，当前没有页表打印结果。 |
-| `waitkill` | 独立运行超时（124）；另一次 GDB 诊断在取指缺页处记录 `epc=0, tval=0` | 该场景尚未跑完。现有记录确定了故障位置，尚不能判定是哪个环节使返回地址变为零。 |
-
-### 5.4 最终 RV64 独立回归及正式评分器的区别
-
-使用 [run_rv64.py](../code/tests/run_rv64.py) 构建并分别启动每个实际用户 ELF，QEMU 6.2.0 使用 -kernel 与单 hart。通过标准：对应功能标记、Lab3 swap 自检、init check memory pass. 同时出现，且无 kernel/user panic。完成标记后由测试器停止本次 QEMU，因此这不是官方评分器的得分。
+在最终 `lab5/code` 下执行：
 
 ~~~bash
-cd lab5/code
-python3 tests/run_rv64.py --cow 1 --out ../report/validation/cow --timeout 35 cow_basic cow_multi cow_readonly cow_wait cow_reclaim hello fork_isolation exec_image forktest forktree exit waitkill spin badarg yield pgdir faultread faultreadkernel testbss
+make
+make grade
 ~~~
 
-实测 19/19 通过，测试器退出码 0。12 个原有 RV64 可用例、2 个新增基础测试和 5 个 COW 用户测试均检查了资源回收；每轮启动还运行内核 COW 自检。完整逐项结果见 [status.tsv](./validation/cow/status.tsv)，各用例构建和串口日志位于同一目录。普通复制阶段独立复测 6/6 通过，见 [普通模式结果](./validation/baseline-recheck/status.tsv)。
+课程 grade 目标创建 /tmp/lab5_grade 临时副本，调用原始 inject.py 将进程创建、系统调用、进程控制测试注入课程规定位置，随后由原始 grade.sh 逐个构建和运行用户测试。13 个用例均有两项检查：用户程序运行结果（7 分）与公共内核输出及注入测试（3 分）。
 
-原 `make grade` 首次退出码为 2，WSL shell 无法解析 Windows CRLF 行尾的 grade.sh。添加 .gitattributes 约束 shell/Python 行尾，仅规范行尾后再次原样运行：外层 timeout 退出 124，评分脚本多次报告缺少 .qemu.out。原脚本还含 x86 eip/esp、段保护及旧式页表输出匹配规则，与 RV64 不一致。原有判分表达式、权重与测试源码均未改动；没有取得官方满分，未把独立测试结果称为 make grade 得分。未将 badsegment、divzero、softint 三个沿用 x86 语义的用例计入 19 项 RV64 通过数。见 [首次评分日志](./validation/original-grade.log)、[LF 后评分日志](./validation/lf-grade.log)。
+| 官方用例 | check result | check output | 得分 |
+|---|---|---|---:|
+| badsegment | OK | OK | 10/10 |
+| divzero | OK | OK | 10/10 |
+| softint | OK | OK | 10/10 |
+| faultread | OK | OK | 10/10 |
+| faultreadkernel | OK | OK | 10/10 |
+| hello | OK | OK | 10/10 |
+| testbss | OK | OK | 10/10 |
+| pgdir | OK | OK | 10/10 |
+| yield | OK | OK | 10/10 |
+| badarg | OK | OK | 10/10 |
+| exit | OK | OK | 10/10 |
+| spin | OK | OK | 10/10 |
+| forktest | OK | OK | 10/10 |
+| **总计** | **13/13** | **13/13** | **130/130** |
+
+实际评分终端末尾：
+
+~~~text
+Total Score: 130/130
+GRADE_EXIT=0
+~~~
+
+完整原始输出：[official-grade.log](./validation/official2026/official-grade.log)，[退出码](./validation/official2026/grade-exit.txt)，[官方文件 SHA-256 校验](./validation/official2026/official-source-verification.json)。130/130 是课程评分器真实输出，不是将补充测试数量换算成成绩。
+
+### 5.2 前置功能与官方注入测试
+
+官方 check output 要求实际串口包含物理内存管理、页表、VMA 和时钟初始化成功标记，并包含三组注入测试通过标记。13 项公共检查均通过。编号 0 由官方 syscall 测试检查，必须返回 -E_INVAL；进程控制检查无子进程时 wait 返回 -E_BAD_PROC、无效 PID 的 kill 返回 -E_INVAL，以及 yield 调度标志。本次按原始断言实现，未更改判分条件。
+
+### 5.3 独立回归测试（补充，不计入官方分数）
+
+在官方源树上使用 [run_rv64.py](../code/tests/run_rv64.py) 实际启动 QEMU。每项检查对应用户输出、官方初始化自检与资源回收标记，并拒绝意外 kernel/user panic。测试代码未向客体注入寄存器。
+
+~~~bash
+python3 tests/run_rv64.py --cow 0 --out ../report/validation/official2026/baseline --timeout 25 fork_isolation exec_image forktest forktree hello waitkill
+python3 tests/run_rv64.py --cow 1 --out ../report/validation/official2026/cow --timeout 25 cow_basic cow_multi cow_readonly cow_wait cow_reclaim hello fork_isolation exec_image forktest forktree exit waitkill spin badarg yield pgdir faultread faultreadkernel testbss
+~~~
+
+普通复制 6/6 通过（[结果](./validation/official2026/baseline/status.tsv)）；COW 模式 19/19 通过（[结果](./validation/official2026/cow/status.tsv)），包括 5 项 COW 专项测试、用户映像替换、地址空间隔离、进程树与等待终止。COW 模式同时要求真实内核 COW 自检标记。各用例构建日志和串口日志同目录保存。
+
+### 5.4 早期框架与最终官方版本的区别
+
+早期曾在公开 uCore 模板中做过独立调试，出现过 x86 风格评分规则、启动不匹配和手工补齐首次用户现场的问题。这些历史记录不是课程官方成绩。最终代码以课程下载的 ZIP 为基准迁移，删除公开模板多出的 swap 等不匹配子系统，保持官方评分源码和用户用例不变。QEMU 参数转换和 GDB 工具选择仅属于宿主环境兼容，实际程序、断言、输出匹配与权重由官方脚本执行。
 
 ### 5.5 双重 GDB 调试分支任务
 
-同一次 hello 的 getpid 系统调用使用两套调试器：宿主 GDB 调试带符号的 QEMU 4.1.1，客体 gdb-multiarch 调试 uCore。完整的实测流程、可执行脚本、关键断点和答辩说明见 [GDB 调试指导书](./GDB_Debug_Guide.md) 与 [自动复现脚本](../code/tests/dual_gdb.sh)。
+在最终官方源码上重新运行 [双重 GDB 自动复现脚本](../code/tests/dual_gdb.sh)，实际记录了同一次 getpid 系统调用的宿主和客体路径，脚本退出码 0。宿主 GDB 调试 QEMU 4.1.1 的 riscv_cpu_do_interrupt，客体 gdb-multiarch 调试 uCore。
 
 | 观察点 | 实测 |
 |---|---|
-| 客体 ecall 前 | pc=0x800096，a0=18 |
-| 宿主 QEMU riscv_cpu_do_interrupt | cause=8，priv=0，pc=0x800096，a0=18 |
-| 客体 syscall | num=18，epc=0x80009a，current PID=2 |
-| sret 返回用户态 | pc=0x80009a，a0=2 |
+| 客体 ecall 前 | pc=0x800096，a0=18，sp=0x7fffffe0 |
+| 宿主 QEMU | cause=8，priv=0，pc=0x800096，a0=18 |
+| 内核 syscall | num=18，epc=0x80009a，current PID=2 |
+| sret 返回用户态 | pc=0x80009a，a0=2，sp=0x7fffffe0 |
 
-说明：编号经 a0 传入，QEMU 模拟 U-mode ecall 进入 S-mode，内核将 epc 前移四字节并分发，最终同一个 a0 变为 PID。未修改客体寄存器。GDB 12.1 验证 set remotetimeout unlimited 可用；宿主停住时客体正常等待。日志见 [host.log](./validation/gdb/host.log)、[guest.log](./validation/gdb/guest.log)、[status.log](./validation/gdb/status.log)。助教视频链接在指导书中保留，但未能直接读取视频内容，实际操作以本机验证为准。
+说明：U-mode ecall 进入异常处理，epc 前移 4 字节；返回时 a0 从调用号变为实际 PID，用户栈指针保持不变。没有修改寄存器来制造执行结果。GDB 12.1 实测支持 `set remotetimeout unlimited`，在宿主断点暂停 QEMU 时客体 GDB 可以继续等待。见[宿主日志](./validation/official2026/gdb/host.log)、[客体日志](./validation/official2026/gdb/guest.log)、[验收状态](./validation/official2026/gdb/status.log)及[答辩指导书](./GDB_Debug_Guide.md)。保留课程助教视频链接，但未直接读取视频内容。
 
 ## 六、扩展练习 Challenge：Copy-on-Write
 
@@ -490,7 +496,7 @@ python3 tests/run_rv64.py --cow 1 --out ../report/validation/cow --timeout 35 co
 
 fork 时 dup_mmap 仍创建独立的 VMA 和页表。copy_range 把驻留物理页映射给子进程，page_insert 增加引用；原可写的父子 PTE 清 W 并置 COW，刷新父进程 TLB。已是 COW 的页继续共享，真正只读页不设置 COW。写页故障由 do_pgfault 检查 VMA 的逻辑权限，再由 cow_resolve_write 在单 hart 临界区核对当前 PTE 和引用数：多引用时分配新页并复制，page_insert 替换写入方映射；独占时原地恢复 W。成功不推进 epc，原写指令重新执行。内核 copy_to_user 也逐页确保可写权限后才向对应物理页写入。分配失败保留旧映射；退出只解除自己的引用，最后引用才释放物理页。
 
-本实现仅支持驻留用户页面的 COW。现有 FIFO swap 是 Lab3 单 mm 教学自检，不能表示多个地址空间的同一物理页；普通用户地址空间不参与该换页后端，无法复制非驻留项时明确报错。Lab3 自检保留，未宣称通用多进程交换或多 hart 同步。
+本实现只支持驻留用户页面的 COW。官方 Lab5 原始框架没有 swap 子系统，因此不将早期公开模板中的 FIFO swap 测试或实现作为本次课程验收要求。非驻留的非零页表项明确拒绝；未宣称通用交换或多 hart 同步。
 
 #### 6.2.2 实际状态转换与计数验证
 
@@ -513,7 +519,7 @@ fork 时 dup_mmap 仍创建独立的 VMA 和页表。copy_range 把驻留物理�
 | cow_wait | waitpid 写回用户退出码不破坏另一个进程的副本 | PASS |
 | cow_reclaim | 24 轮 fork、写入、退出、等待，资源回归初值 | PASS |
 
-每个测试使用真实 U-mode 指令运行，均出现 init check memory pass.，并执行同一内核自检。参见 [cow_basic 串口](./validation/cow/cow_basic.serial.log)、[cow_multi 串口](./validation/cow/cow_multi.serial.log)、[cow_readonly 串口](./validation/cow/cow_readonly.serial.log)、[cow_wait 串口](./validation/cow/cow_wait.serial.log)、[cow_reclaim 串口](./validation/cow/cow_reclaim.serial.log)。基础测试回归见 5.4。
+每个测试使用真实 U-mode 指令运行，均出现 init check memory pass.，并执行同一内核自检。参见 [cow_basic 串口](./validation/official2026/cow/cow_basic.serial.log)、[cow_multi 串口](./validation/official2026/cow/cow_multi.serial.log)、[cow_readonly 串口](./validation/official2026/cow/cow_readonly.serial.log)、[cow_wait 串口](./validation/official2026/cow/cow_wait.serial.log)、[cow_reclaim 串口](./validation/official2026/cow/cow_reclaim.serial.log)。基础测试回归见 5.4。
 
 ### 6.3 Dirty COW 竞态风险与修复
 
@@ -530,7 +536,7 @@ Dirty COW（CVE-2016-5195）是 Linux 内存子系统的 COW 竞态，错误地�
 
 用户 ELF 的字节随内核镜像一起进入物理内存。构建时，Makefile 先使用 `tools/user.ld` 链接每个用户程序，随后在链接 `bin/kernel` 时用 `--format=binary $(USER_BINS) --format=default` 把这些 ELF 作为数据嵌入内核，再由 `objcopy` 生成 `bin/ucore.img`。QEMU 将镜像放入内存时，用户 ELF 已经可由内核寻址。此时还没有为它建立用户栈，也没有 CPU 正在执行它的入口。[构建规则](../code/Makefile) · [用户链接脚本](../code/tools/user.ld)
 
-把 ELF 装入具体进程发生在后面。默认的 `user_main()` 调用 `KERNEL_EXECVE(exit)`，通过链接器符号取得 `exit` 映像的起点和长度。`load_icode()` 按 ELF 程序头为可装载段建立用户映射、复制文件内容、将段尾需要补齐的区域清零，并准备用户栈。首次进入 U 态还需要有效的 `sp`、`sepc` 和 `sstatus`。第 5.1 节的断点正好落在两者之间：内核已经找到嵌入的程序，首次返回现场仍有三个字段要填写。[程序选择和 ELF 装载](../code/kern/process/proc.c)
+把 ELF 装入具体进程发生在后面。默认的 `user_main()` 调用 `KERNEL_EXECVE(exit)`，通过链接器符号取得 `exit` 映像的起点和长度。`load_icode()` 按 ELF 程序头为可装载段建立用户映射、复制文件内容、将段尾需要补齐的区域清零，并准备用户栈。首次进入 U 态还需要有效的 `sp`、`sepc` 和 `sstatus`。早期调试中这三个字段尚未填写时曾出现取指缺页；最终官方代码已经由 load_icode 建立它们，无需 GDB 人工修改寄存器。[程序选择和 ELF 装载](../code/kern/process/proc.c)
 
 以 Linux 上从文件系统启动普通 ELF 为例，shell 启动外部程序时可以通过 `execve()` 指定可执行文件的路径。内核在执行请求到来时建立该程序的地址空间，文件映射的页面通常可以在首次访问时按需调入，因此安装或更换普通应用无须重新链接内核。Lab5 将测试程序预先嵌入镜像，使第一个用户进程可以在还没有可执行文件路径查找和文件装载接口的阶段启动；更换嵌入的程序内容则需要重新构建镜像。[Linux execve(2)](https://man7.org/linux/man-pages/man2/execve.2.html) · [Linux 内核内存管理文档](https://docs.kernel.org/admin-guide/mm/concepts.html)
 

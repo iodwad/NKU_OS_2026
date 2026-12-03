@@ -1,2 +1,23 @@
 *.sh text eol=lf
 *.py text eol=lf
+
+# Preserve original course grading files and original user test bytes.
+tools/grade.sh -text
+tools/inject.py -text
+tools/test_lab5.c -text
+tools/test_lab5.h -text
+user/badarg.c -text
+user/badsegment.c -text
+user/divzero.c -text
+user/exit.c -text
+user/faultread.c -text
+user/faultreadkernel.c -text
+user/forktest.c -text
+user/forktree.c -text
+user/hello.c -text
+user/pgdir.c -text
+user/softint.c -text
+user/spin.c -text
+user/testbss.c -text
+user/waitkill.c -text
+user/yield.c -text

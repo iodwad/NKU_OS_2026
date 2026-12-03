@@ -51,3 +51,6 @@ int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool shar
 ## 验收
 
 make；真实运行 hello、forktest、forktree、exit、badarg、waitkill；增加父子返回值、父子写入隔离、页面权限、多轮创建回收及分配失败测试。记录退出码、物理页与内核分配数量；git diff --check。给出四函数状态、回收修复、实际证据、失败与模块四接口约定。
+
+
+> **最终官方版本接口核对：** 本提示词保留开发阶段的设计和实现记录。最终提交以课程 Lab5 原始 ZIP 为准，页表字段/接口采用 pgdir、boot_pgdir_pa、boot_pgdir_va、lsatp；无效及空系统调用槽返回 -E_INVAL。官方框架不含 swap 后端；评分以原版 make grade 为准，补充测试单独记录。

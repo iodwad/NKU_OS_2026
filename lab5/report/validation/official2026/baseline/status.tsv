@@ -1,0 +1,6 @@
+fork_isolation	PASS	
+exec_image	PASS	
+forktest	PASS	
+forktree	PASS	
+hello	PASS	
+waitkill	PASS	

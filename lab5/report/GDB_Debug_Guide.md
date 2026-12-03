@@ -4,7 +4,7 @@
 
 在同一次 getpid 系统调用中，客体 RV64 GDB 观察用户指令、内核分发和返回；宿主 x86-64 GDB 观察 QEMU 模拟 CPU 处理 U-mode ecall 的代码。两者调试的对象不同，不是在同一远程端口上连接两个 guest GDB。
 
-本机已经验证：
+本机已在最终课程官方源码上重新验证：
 
 - Windows + WSL Ubuntu，GDB / gdb-multiarch 12.1。
 - 日常回归：系统 QEMU 6.2.0。
@@ -18,12 +18,12 @@
 
 ~~~bash
 cd /mnt/d/college_study_materials/junior_year_fall/OS/lab5/lab5/code
-bash tests/dual_gdb.sh
+bash tests/dual_gdb.sh ../report/validation/official2026/gdb
 ~~~
 
 脚本默认选择 hello，自动从用户 ELF 反汇编提取 sys_getpid 中的 ecall 地址，启动宿主 GDB、QEMU 和客体 GDB；只记录一次 getpid 路径，最后停止本次调试创建的 QEMU。可以设置 QEMU_DEBUG、QEMU_BIOS_DIR、GDB_PORT 改用自己的调试构建和端口。若切换普通复制/COW 编译选项，应先清理再构建，避免旧对象文件。
 
-实际日志：[宿主日志](./validation/gdb/host.log)、[客体日志](./validation/gdb/guest.log)、[反汇编](./validation/gdb/user_getpid.asm)、[验收状态](./validation/gdb/status.log)。
+实际日志：[宿主日志](./validation/official2026/gdb/host.log)、[客体日志](./validation/official2026/gdb/guest.log)、[反汇编](./validation/official2026/gdb/user_getpid.asm)、[验收状态](./validation/official2026/gdb/status.log)。
 
 ## 3. 手工答辩演示
 
@@ -133,4 +133,4 @@ x/i $pc
 
 ## 5. 答辩建议
 
-简短演示四个观察点即可：用户 a0=18 的 ecall、QEMU cause=8/priv=0、内核 epc 加 4 且 current PID 为 2、用户返回 a0=2。讲清楚硬件模拟层与 OS 服务层的区别。更多命令和完整输出保留在报告及 validation/gdb/ 中。
+简短演示四个观察点即可：用户 a0=18 的 ecall、QEMU cause=8/priv=0、内核 epc 加 4 且 current PID 为 2、用户返回 a0=2。讲清楚硬件模拟层与 OS 服务层的区别。更多命令和完整输出保留在报告及 validation/official2026/gdb/ 中。

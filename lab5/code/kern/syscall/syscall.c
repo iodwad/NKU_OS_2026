@@ -86,7 +86,7 @@ syscall(void) {
         return;
     }
     if (syscalls[num] == NULL) {
-        tf->gpr.a0 = -E_UNIMP;
+        tf->gpr.a0 = -E_INVAL;
         return;
     }
 

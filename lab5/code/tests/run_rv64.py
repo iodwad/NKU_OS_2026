@@ -51,8 +51,9 @@ for case in args.cases:
     (out/(case+".serial.log")).write_bytes(data)
     t=data.decode("utf-8","replace")
     checks=markers.get(case,[])
-    missing=[x for x in checks+["check_swap() succeeded!","init check memory pass."] if x not in t]
+    missing=[x for x in checks+["check_alloc_page() succeeded!","check_pgdir() succeeded!","check_boot_pgdir() succeeded!","check_vma_struct() succeeded!","check_vmm() succeeded.","init check memory pass."] if x not in t]
     bad="kernel panic at" in t or "user panic at" in t
+    if args.cow=="1" and "COW selftest pass: identity refs OOM readonly kernel-write reclaim" not in t: missing.append("COW selftest")
     status="PASS" if not missing and not bad else "FAIL"
     detail="missing="+",".join(missing) if missing else ""
     if bad: detail+=" panic"

@@ -42,3 +42,6 @@ copy_to_user 对跨页合法用户缓冲区遵守 COW，不用直接物理映射
 ## 验收
 
 新增 cow_basic、cow_multi、cow_readonly、cow_wait、cow_reclaim 等测试：物理页共享证据、父写/子写、多个共享者、独占优化、真只读拒绝、跨页、内核写回、分配失败、退出回收、状态不变量。对照普通 fork 与 COW 的数据页/页表页数量、复制次数、写缺页次数及可测时间，场景为不写、少写、多写；不能凭相同初值证明共享。运行 make、make grade 和所有基础测试，记录工具兼容限制，不更改判分。报告 6.1 状态与设计、6.2 实现和测试、6.3 Dirty COW 分析；测试放 code，材料放 report，不新增顶层 evidence。git diff --check。
+
+
+> **最终官方版本接口核对：** 本提示词保留开发阶段的设计和实现记录。最终提交以课程 Lab5 原始 ZIP 为准，页表字段/接口采用 pgdir、boot_pgdir_pa、boot_pgdir_va、lsatp；无效及空系统调用槽返回 -E_INVAL。官方框架不含 swap 后端；评分以原版 make grade 为准，补充测试单独记录。

@@ -44,3 +44,6 @@ int do_kill(int pid);
 ## 验收
 
 make；hello、yield、exit、spin、waitkill、badarg、forktest、forktree、faultread、faultreadkernel、testbss。覆盖正常/错误退出码、父先等与子先退、重复等待、多进程 yield、终止运行和等待中的目标、孤儿收养、非法及重复 PID、循环资源回收。保留 nr_free_pages、kallocated、nr_process 与链表检查。实际运行 make grade；原评分器可能沿用 x86 文本与旧 QEMU 启动方式，应区分功能失败与兼容性问题，不修改预期输出、权重或断言。交付真实日志、状态转换、资源所有权、diff 和未解决问题。
+
+
+> **最终官方版本接口核对：** 本提示词保留开发阶段的设计和实现记录。最终提交以课程 Lab5 原始 ZIP 为准，页表字段/接口采用 pgdir、boot_pgdir_pa、boot_pgdir_va、lsatp；无效及空系统调用槽返回 -E_INVAL。官方框架不含 swap 后端；评分以原版 make grade 为准，补充测试单独记录。
