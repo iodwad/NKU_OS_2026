@@ -201,7 +201,7 @@ dup_mmap(struct mm_struct *to, struct mm_struct *from) {
 
         insert_vma_struct(to, nvma);
 
-        bool share = 0;
+        bool share = LAB5_COW;
         int ret = copy_range(to->pgdir, from->pgdir, vma->vm_start, vma->vm_end, share);
         if (ret != 0) return ret;
     }
@@ -411,6 +411,41 @@ volatile unsigned int pgfault_num=0;
  *         -- The U/S flag (bit 2) indicates whether the processor was executing at user mode (1)
  *            or supervisor mode (0) at the time of the exception.
  */
+// LAB5 COW: called only for a logically writable user mapping.
+// Test-only allocation failure is passed explicitly by the local self-test.
+static int
+cow_resolve_write(struct mm_struct *mm, uintptr_t addr, bool force_oom) {
+    bool flag;
+    local_intr_save(flag);
+    int ret = -E_INVAL;
+    struct vma_struct *vma = find_vma(mm, addr);
+    pte_t *ptep = get_pte(mm->pgdir, addr, 0);
+    if (vma == NULL || addr < vma->vm_start || addr >= vma->vm_end ||
+        !(vma->vm_flags & VM_WRITE) || ptep == NULL ||
+        (*ptep & (PTE_V|PTE_U|PTE_COW|PTE_W|PTE_R)) !=
+        (PTE_V|PTE_U|PTE_COW|PTE_R)) goto out;
+    pte_t old = *ptep;
+    struct Page *page = pte2page(old);
+    assert(page_ref(page) > 0);
+    if (page_ref(page) == 1) {
+        *ptep = (old | PTE_W) & ~PTE_COW;
+        tlb_invalidate(mm->pgdir, addr);
+        ret = 0;
+        goto out;
+    }
+    struct Page *newpage = force_oom ? NULL : alloc_page();
+    if (newpage == NULL) { ret = -E_NO_MEM; goto out; }
+    memcpy(page2kva(newpage), page2kva(page), PGSIZE);
+    // The interrupt-protected single-hart operation keeps the source alive.
+    // Revalidate before replacing; failure preserves old content and mapping.
+    if (*ptep != old) { free_page(newpage); goto out; }
+    ret = page_insert(mm->pgdir, newpage, addr, (old & PTE_USER) | PTE_W);
+    if (ret != 0) free_page(newpage);
+out:
+    local_intr_restore(flag);
+    return ret;
+}
+
 int
 do_pgfault(struct mm_struct *mm, uint_t error_code, uintptr_t addr) {
     if (mm == NULL || mm->pgdir == NULL) return -E_INVAL;
@@ -439,7 +474,11 @@ do_pgfault(struct mm_struct *mm, uint_t error_code, uintptr_t addr) {
         return 0;
     }
     // A present page with an incompatible permission is not a swap entry.
-    if (*ptep & PTE_V) return -E_INVAL;
+    if (*ptep & PTE_V) {
+        if (write && (*ptep & PTE_COW))
+            return cow_resolve_write(mm, addr, 0);
+        return -E_INVAL;
+    }
     // The original FIFO backend is retained for its single-mm lab self-test.
     if (!swap_init_ok || mm != check_mm_struct) return -E_UNIMP;
     struct Page *page = NULL;
@@ -480,3 +519,82 @@ user_mem_check(struct mm_struct *mm, uintptr_t addr, size_t len, bool write) {
     return KERN_ACCESS(addr, addr + len);
 }
 
+
+// Real kernel checks of page identity, flags, references and resource balance.
+// Runs before init's user process is created. No user state is altered.
+void
+cow_selftest(void) {
+#if LAB5_COW
+    size_t initial = nr_free_pages();
+    unsigned int saved_faults = pgfault_num;
+    struct mm_struct m[3];
+    struct vma_struct v[3][2];
+    struct Page *roots[3];
+    const uintptr_t va = UTEXT;
+    memset(m, 0, sizeof(m));
+    memset(v, 0, sizeof(v));
+    for (int i = 0; i < 3; ++i) {
+        roots[i] = alloc_page();
+        assert(roots[i] != NULL);
+        m[i].pgdir = page2kva(roots[i]);
+        memset(m[i].pgdir, 0, PGSIZE);
+        list_init(&m[i].mmap_list);
+        for (int j = 0; j < 2; ++j) {
+            v[i][j].vm_start = va + j * PGSIZE;
+            v[i][j].vm_end = v[i][j].vm_start + PGSIZE;
+            v[i][j].vm_flags = VM_READ | (j == 0 ? VM_WRITE : 0);
+            insert_vma_struct(&m[i], &v[i][j]);
+        }
+    }
+    struct Page *data = alloc_page(), *ro = alloc_page();
+    assert(data != NULL && ro != NULL);
+    memset(page2kva(data), 0, PGSIZE); memset(page2kva(ro), 0, PGSIZE);
+    *(int *)page2kva(data) = 17;
+    assert(page_insert(m[0].pgdir, data, va, PTE_U|PTE_R|PTE_W) == 0);
+    assert(page_insert(m[0].pgdir, ro, va+PGSIZE, PTE_U|PTE_R) == 0);
+    size_t before = nr_free_pages();
+    assert(copy_range(m[1].pgdir, m[0].pgdir, va, va+2*PGSIZE, 0) == 0);
+    size_t eager = before - nr_free_pages();
+    assert(get_page(m[1].pgdir, va, NULL) != data);
+    exit_mmap(&m[1]);
+    assert(nr_free_pages() == before);
+    assert(copy_range(m[1].pgdir, m[0].pgdir, va, va+2*PGSIZE, 1) == 0);
+    size_t shared = before - nr_free_pages();
+    assert(eager == shared + 2);
+    assert(copy_range(m[2].pgdir, m[0].pgdir, va, va+2*PGSIZE, 1) == 0);
+    assert(page_ref(data) == 3 && page_ref(ro) == 3);
+    for (int i = 0; i < 3; ++i) {
+        pte_t *p = get_pte(m[i].pgdir, va, 0);
+        assert(pte2page(*p) == data && (*p & PTE_COW) && !(*p & PTE_W));
+        p = get_pte(m[i].pgdir, va+PGSIZE, 0);
+        assert(pte2page(*p) == ro && !(*p & (PTE_COW|PTE_W)));
+    }
+    pte_t old = *get_pte(m[1].pgdir, va, 0);
+    before = nr_free_pages();
+    assert(cow_resolve_write(&m[1], va, 1) == -E_NO_MEM);
+    assert(*get_pte(m[1].pgdir, va, 0) == old && page_ref(data) == 3);
+    assert(nr_free_pages() == before);
+    // Kernel-to-user write must also split a shared COW page.
+    int changed = 93;
+    assert(copy_to_user(&m[1], (void *)va, &changed, sizeof(changed)));
+    struct Page *copy = get_page(m[1].pgdir, va, NULL);
+    assert(copy != data && *(int *)page2kva(copy) == 93);
+    assert(*(int *)page2kva(data) == 17 && page_ref(data) == 2);
+    size_t split = before - nr_free_pages();
+    assert(split == 1);
+    assert(do_pgfault(&m[1], CAUSE_STORE_PAGE_FAULT, va+PGSIZE) == -E_INVAL);
+    exit_mmap(&m[2]);
+    assert(page_ref(data) == 1);
+    before = nr_free_pages();
+    assert(do_pgfault(&m[0], CAUSE_STORE_PAGE_FAULT, va) == 0);
+    assert(nr_free_pages() == before && get_page(m[0].pgdir, va, NULL) == data);
+    assert((*get_pte(m[0].pgdir, va, 0) & (PTE_W|PTE_COW)) == PTE_W);
+    exit_mmap(&m[0]); exit_mmap(&m[1]);
+    for (int i = 0; i < 3; ++i) free_page(roots[i]);
+    assert(nr_free_pages() == initial);
+    pgfault_num = saved_faults;
+    cprintf("COW page accounting: eager=%d shared=%d split=%d sole=0\n",
+            (int)eager, (int)shared, (int)split);
+    cprintf("COW selftest pass: identity refs OOM readonly kernel-write reclaim\n");
+#endif
+}

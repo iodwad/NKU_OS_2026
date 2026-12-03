@@ -1,0 +1,3 @@
++ cc kern/mm/kmalloc.c
++ cc kern/process/proc.c
++ ld bin/kernel

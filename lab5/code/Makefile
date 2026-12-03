@@ -37,6 +37,10 @@ CFLAGS  := -mcmodel=medany -O2 -std=gnu99 -Wno-unused
 CFLAGS	+= -fno-builtin -Wall -nostdinc $(DEFS)
 CFLAGS	+= -fno-stack-protector -ffunction-sections -fdata-sections
 CTYPE	:= c S
+CFLAGS += -g
+# COW=0 selects the eager-copy comparison baseline. Clean when changing mode.
+COW ?= 1
+CFLAGS += -DLAB5_COW=$(COW)
 
 LD      := $(GCCPREFIX)ld
 LDFLAGS	:= -m elf64lriscv

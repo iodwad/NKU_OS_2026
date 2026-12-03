@@ -10,6 +10,10 @@ args=p.parse_args()
 root=pathlib.Path(__file__).resolve().parents[1]
 out=pathlib.Path(args.out).resolve(); out.mkdir(parents=True,exist_ok=True)
 os.chdir(root)
+template = root / ".gdb.in"
+template_bytes = template.read_bytes() if template.exists() else None
+subprocess.run(["make", "clean"], check=True, stdout=subprocess.DEVNULL)
+if template_bytes is not None: template.write_bytes(template_bytes)
 markers={
  "hello":["hello pass."],"yield":["yield pass."],"badarg":["badarg pass."],
  "exit":["exit pass."],"spin":["spin may pass."],"waitkill":["kill parent ok.","kill child1 ok."],

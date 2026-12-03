@@ -389,8 +389,26 @@ int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end,
         // Swap slots in the teaching swap backend cannot be duplicated safely.
         if (!(*src & PTE_V)) return -E_UNIMP;
         if (!(*src & PTE_U) || !(*src & (PTE_R | PTE_X))) return -E_INVAL;
-        uint32_t perm = *src & PTE_USER;
-        struct Page *page = pte2page(*src), *npage = alloc_page();
+        uint32_t perm = *src & (PTE_USER | PTE_COW);
+        struct Page *page = pte2page(*src);
+        if (share) {
+            // Parent mm is locked by copy_mm. Single-hart interrupt protection
+            // covers both the new reference and removal of the old write right.
+            bool flag;
+            local_intr_save(flag);
+            if (perm & PTE_W) perm = (perm & ~PTE_W) | PTE_COW;
+            int ret = page_insert(to, page, start, perm);
+            if (ret == 0 && (*src & PTE_W)) {
+                *src = (*src & ~PTE_W) | PTE_COW;
+                tlb_invalidate(from, start);
+            }
+            local_intr_restore(flag);
+            if (ret != 0) return ret;
+            continue;
+        }
+        // Eager-copy reference mode: an original COW mapping is logically writable.
+        if (perm & PTE_COW) perm = (perm & ~PTE_COW) | PTE_W;
+        struct Page *npage = alloc_page();
         if (npage == NULL) return -E_NO_MEM;
         memcpy(page2kva(npage), page2kva(page), PGSIZE);
         int ret = page_insert(to, npage, start, perm);
@@ -441,7 +459,7 @@ int page_insert(pde_t *pgdir, struct Page *page, uintptr_t la, uint32_t perm) {
 // invalidate a TLB entry, but only if the page tables being
 // edited are the ones currently in use by the processor.
 void tlb_invalidate(pde_t *pgdir, uintptr_t la) {
-    asm volatile("sfence.vma %0" : : "r"(la));
+    asm volatile("sfence.vma %0" : : "r"(la) : "memory");
 }
 
 // pgdir_alloc_page - call alloc_page & page_insert functions to

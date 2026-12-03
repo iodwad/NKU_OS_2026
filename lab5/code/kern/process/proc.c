@@ -906,6 +906,7 @@ user_main(void *arg) {
 //LAB5 module2 2413902
 static int
 init_main(void *arg) {
+    cow_selftest();
     size_t nr_free_pages_store = nr_free_pages();
     size_t kernel_allocated_store = kallocated();
 

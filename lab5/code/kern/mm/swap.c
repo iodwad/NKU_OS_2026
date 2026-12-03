@@ -83,6 +83,7 @@ volatile unsigned int swap_out_num=0;
 int
 swap_out(struct mm_struct *mm, int n, int in_tick)
 {
+     if (mm == NULL || mm != check_mm_struct) return 0;
      int i;
      for (i = 0; i != n; ++ i)
      {

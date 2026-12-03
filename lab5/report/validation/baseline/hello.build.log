@@ -1,0 +1,4 @@
++ cc kern/process/proc.c
++ cc user/exec_image.c
++ cc user/fork_isolation.c
++ ld bin/kernel

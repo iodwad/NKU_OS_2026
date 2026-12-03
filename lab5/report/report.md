@@ -7,7 +7,7 @@
 | 实验名称 | Lab5:用户程序 |
 | 小组成员 | 张宸笛号—2412565、朱泽帅—2411560、马梓涵—2413902 |
 | 实验实现完成日期 | |
-| 实验报告更新日期 | 2026-12-01 |
+| 实验报告更新日期 | 2026-12-02 |
 
 ### 小组分工
 
@@ -135,6 +135,8 @@ COW 的思路是先共享，等确实需要写入时再复制。`fork` 后，父
 
 ### 4.1 系统调用与异常返回
 
+以下 4.1.1–4.1.4 保留模块一首次提交（004d675）的实现记录；最终联调修改见 4.1.5。
+
 **负责人　朱泽帅（2411560）**
 
 #### 4.1.1 跟踪一次 `getpid()`
@@ -195,6 +197,12 @@ if (syscalls[num] == NULL) {
 我们沿用 Lab4 的四段式结构，把 AI 辅助实现需要遵守的接口和可检验行为写成提示词。`[PROMPT]` 限定模块一的 11 个函数，`[RELY]` 给出本仓库的寄存器约定和进程层接口，`[GUARANTEE]` 约定编号检查及返回值，`[SPECIFICATION]` 逐个列出调用的输入、结果和边界情况。例如 `wait(0, NULL)` 允许省略退出码，而传入非空退出码指针时必须检查可写性；“空指针一律报错”会破坏已有接口。[按实验规格整理的四段式提示词](./prompts/2411560/Syscall_Implementation_Prompt.md)
 
 初次核对发现，框架已能识别用户态 `ecall`，七个 `sys_*` 也已正确转交请求，因此保留了这些实现。修改集中在分发器、`sys_exec`、`sys_pgdir` 和两处寄存器封装。验证时使用同一个表外编号 32 作前后对照。原分发器停在 `__panic`，修复后用户收到 −3，同一进程继续执行后续检查。这比只观察一次 `hello` 输出更能说明边界处理发生了什么变化。
+
+#### 4.1.5 联调后补齐的系统调用
+
+原先用户态 exec 仅检查参数并返回 -E_UNIMP，页表打印也未实现。最终版本补齐了两者。`sys_exec()` 将完整参数交给 `do_execve()`。它先检查用户名称和 ELF 缓冲区的完整范围，再将用户 ELF 复制到内核拥有的连续物理页；在新地址空间成功建立前保留旧 mm 和 trapframe，失败返回错误且原程序仍可继续。成功时切换到新页表、恢复新程序现场，再清理暂存缓冲区与旧 mm 的最后一个引用。用户库新增 `exec()` 与 `sys_exec()`，保持 a0–a5 的原调用约定。
+
+`sys_pgdir()` 调用新增的 Sv39 用户页表打印函数，按当前进程 VMA 遍历实际有效用户 PTE，显示虚拟地址及 u/r/w/x 权限。它不输出内核映射。最终 `exec_image` 测试验证无效 ELF 不破坏原程序，并由父进程确认子进程成功替换映像后的退出码为 42；`pgdir` 测试同时要求出现真实的 Sv39 页表输出和通过标志。
 
 ### 4.2 第一个用户进程的创建和加载
 
@@ -321,11 +329,74 @@ all user-mode processes have quit.
 
 默认的 `exit` 用例可以打印父子进程信息，但在 fork 后出现加载页故障和取指页故障。当前 `copy_range()` 仍留有未补齐的复制位置，需要完成进程复制部分后继续检查。因而本次结果是第一个用户程序已能独立启动，完整的复制、退出及物理页回收仍需合并后联调。
 
+#### 4.2.6 联调后状态
+
+4.2.5 是模块二独立交付的阶段结果。最终联调修复公共三级页表释放和 SLOB 后备页回收后，hello 可以从 QEMU 正常启动，不依赖 GDB 注入寄存器，且打印 init check memory pass.；用户缓冲区形式的 exec 也由 4.1.5 的事务式装载路径补齐。模块二原有 ELF 边界、段权限、BSS 和用户栈设置保留。
+
 ### 4.3 用户进程复制
+
+**负责人（原小组分工）：2412565**
+
+#### 4.3.1 模块功能和调用链
+
+用户调用 fork 后，系统调用层将当前 trapframe 与保存的用户栈指针传给 do_fork。子进程先取得 PCB 和内核栈，再建立地址空间与寄存器现场，最后才登记 PID、父子关系并成为可运行进程。
+
+~~~text
+sys_fork → do_fork → alloc_proc → setup_kstack
+                    → copy_mm → dup_mmap → copy_range
+                    → copy_thread → hash_proc / set_links → wakeup_proc
+~~~
+
+| 函数 | 实现要点 |
+|---|---|
+| `do_fork()` | 分配 PCB、栈、地址空间和现场；失败逆序回收；在临界区分配 PID 与登记关系后才唤醒。父进程得到子 PID。 |
+| `copy_mm()` | 内核线程沿用启动页表；CLONE_VM 增加已有 mm 引用；普通 fork 创建独立 mm 与根页表，调用 dup_mmap。 |
+| `dup_mmap()` | 复制 VMA 起止与权限，逐区域调用 copy_range，并传播实际错误码。 |
+| `copy_range()` | 普通模式复制已驻留的物理页内容，建立子页表映射；COW 模式见第六部分。未映射地址保持空洞，非驻留交换项明确拒绝。 |
+
+`copy_thread()` 将 trapframe 放在独立内核栈上，子进程 a0=0，用户 sp 继承父现场；内核线程使用对齐后的初始栈。调度切换 satp 后显式执行 sfence.vma，避免地址转换缓存保留旧进程映射。
+
+#### 4.3.2 普通复制和三级页表回收
+
+普通复制的核心是 alloc_page → memcpy(PGSIZE) → page_insert。page_insert 管理页引用；若映射失败，释放尚未进入页表的新物理页，已经完成的映射由 copy_mm 失败清理路径处理。普通复制用 COW=0 作为对照模式。
+
+原来的 exit_range 只释放根项指向的中间页表，遗漏 Sv39 的末级页表。修复后先由 unmap_range 撤销各 VMA 的数据页映射，再检查用户根项下的末级页表是否为空。空末级页表可以释放并清除中间项，整张中间页表为空时再释放它；不释放启动页表中的共享内核映射。这也覆盖 get_pte 部分建立页表后失败的情况。
+
+#### 4.3.3 提示词与实现迭代
+
+[四段式实现提示词](./prompts/2412565/Process_Fork_Implementation_Prompt.md)。SPEC 将正常复制、内核线程、CLONE_VM、页面权限、非驻留项和失败回滚分开，并将父子变量写入隔离与页表回收列入验收。
+
+首次测试 fork_isolation 和 exec_image 已通过，但 32 子进程的 forktest、31 节点的 forktree 在打印用户输出后仍触发资源断言。进一步检查发现旧 SLOB 不归还完全空闲的后备页，kallocated 也固定返回 0。我们修正同页合并和整页归还、连续页申请的向上取整，并记录真实的活跃分配大小。复测两个用例和 init 的资源数量断言均通过。没有删除内存检查。
+
+[普通复制、进程树与等待复测](./validation/baseline-recheck/status.tsv)；[父子独立性测试源码](../code/user/fork_isolation.c)。
 
 ### 4.4 进程退出、让出与终止
 
+**负责人（原小组分工）：2412565**
+
+#### 4.4.1 状态及资源所有权
+
+| 操作 | 关键状态变化 | 资源处理 |
+|---|---|---|
+| do_exit | RUNNABLE → ZOMBIE | 先切换到内核页表并同步 cr3/mm；最后一个 mm 引用才回收地址空间；保存退出码，唤醒父进程。 |
+| do_yield | RUNNABLE 保持不变 | 设置 need_resched，在 Trap 返回前由 schedule 选择下一进程。 |
+| do_kill | 设置 PF_EXITING | 在临界区查找目标，拒绝无效、受保护和僵尸进程；可中断睡眠者被唤醒，目标自行进入退出路径。 |
+| do_wait | 有活子进程时 SLEEPING，唤醒后重新检查 | 找到僵尸才写回退出码、移除关系和哈希项，最后释放其 PCB 和内核栈。 |
+
+退出时父进程若在 WT_CHILD 等待则唤醒；退出进程的子进程交给 initproc，已成僵尸的被收养子进程可通知 initproc。当前运行进程不能自行释放正在使用的内核栈，因此 do_exit 与 do_wait 的职责不能混淆。idleproc 和 initproc 不允许被普通 kill 销毁。所有子进程结束后 init 保留为等待中的系统进程，而不是从内核入口返回后错误地调用 do_exit。
+
+#### 4.4.2 异常处理与同步
+
+本实验为单 hart。关中断保护退出状态与父子关系的更新、目标查找及退出标志；不把这种保护外推为多核锁方案。Trap 返回用户态前检查 PF_EXITING 和 need_resched，时钟中断给长期运行的进程重新调度机会。对用户态非法取指、加载、写入和其他不可恢复异常，退出相应进程；内核不可恢复异常仍 panic。合法缺页进入 do_pgfault，不将有效但权限不满足的 PTE 当作交换项处理。内核 copy_to_user/copy_from_user 按页检查映射，避免直接使用无效用户指针。
+
+#### 4.4.3 提示词与验证
+
+[四段式实现提示词](./prompts/2412565/Process_Lifecycle_Implementation_Prompt.md)。初次 waitkill 在 10 秒内只打印 kill parent ok.；时钟重调度间隔使多次 yield 的路径需要更长的真实观察窗口。将独立测试限时设为 35 秒，不改变调度时间片，复测得到 kill parent ok.、kill child1 ok. 和 init check memory pass.。exit、spin、badarg、forktest、forktree 也在最终回归中通过。原有资源检查断言保留。
+
+
 ## 五、测试与验证
+
+5.1–5.3 是模块一早期独立测试记录（004d675），不是最终版状态；最终无人工寄存器修补的回归见 5.4。
 
 ### 5.1 编译与首次启动
 
@@ -368,11 +439,37 @@ Fixture U-mode context: sp=0x80000000 sstatus=0x40020 epc=0x800020
 | `pgdir` | 用户程序打印 `pgdir pass.`；直接检查 `sys_pgdir()` 得到 −20 | 用户程序忽略了返回值，当前没有页表打印结果。 |
 | `waitkill` | 独立运行超时（124）；另一次 GDB 诊断在取指缺页处记录 `epc=0, tval=0` | 该场景尚未跑完。现有记录确定了故障位置，尚不能判定是哪个环节使返回地址变为零。 |
 
+### 5.4 最终 RV64 独立回归及正式评分器的区别
+
+使用 [run_rv64.py](../code/tests/run_rv64.py) 构建并分别启动每个实际用户 ELF，QEMU 6.2.0 使用 -kernel 与单 hart。通过标准：对应功能标记、Lab3 swap 自检、init check memory pass. 同时出现，且无 kernel/user panic。完成标记后由测试器停止本次 QEMU，因此这不是官方评分器的得分。
+
+~~~bash
+cd lab5/code
+python3 tests/run_rv64.py --cow 1 --out ../report/validation/cow --timeout 35 cow_basic cow_multi cow_readonly cow_wait cow_reclaim hello fork_isolation exec_image forktest forktree exit waitkill spin badarg yield pgdir faultread faultreadkernel testbss
+~~~
+
+实测 19/19 通过，测试器退出码 0。12 个原有 RV64 可用例、2 个新增基础测试和 5 个 COW 用户测试均检查了资源回收；每轮启动还运行内核 COW 自检。完整逐项结果见 [status.tsv](./validation/cow/status.tsv)，各用例构建和串口日志位于同一目录。普通复制阶段独立复测 6/6 通过，见 [普通模式结果](./validation/baseline-recheck/status.tsv)。
+
+原 `make grade` 首次退出码为 2，WSL shell 无法解析 Windows CRLF 行尾的 grade.sh。添加 .gitattributes 约束 shell/Python 行尾，仅规范行尾后再次原样运行：外层 timeout 退出 124，评分脚本多次报告缺少 .qemu.out。原脚本还含 x86 eip/esp、段保护及旧式页表输出匹配规则，与 RV64 不一致。原有判分表达式、权重与测试源码均未改动；没有取得官方满分，未把独立测试结果称为 make grade 得分。未将 badsegment、divzero、softint 三个沿用 x86 语义的用例计入 19 项 RV64 通过数。见 [首次评分日志](./validation/original-grade.log)、[LF 后评分日志](./validation/lf-grade.log)。
+
+### 5.5 双重 GDB 调试分支任务
+
+同一次 hello 的 getpid 系统调用使用两套调试器：宿主 GDB 调试带符号的 QEMU 4.1.1，客体 gdb-multiarch 调试 uCore。完整的实测流程、可执行脚本、关键断点和答辩说明见 [GDB 调试指导书](./GDB_Debug_Guide.md) 与 [自动复现脚本](../code/tests/dual_gdb.sh)。
+
+| 观察点 | 实测 |
+|---|---|
+| 客体 ecall 前 | pc=0x800096，a0=18 |
+| 宿主 QEMU riscv_cpu_do_interrupt | cause=8，priv=0，pc=0x800096，a0=18 |
+| 客体 syscall | num=18，epc=0x80009a，current PID=2 |
+| sret 返回用户态 | pc=0x80009a，a0=2 |
+
+说明：编号经 a0 传入，QEMU 模拟 U-mode ecall 进入 S-mode，内核将 epc 前移四字节并分发，最终同一个 a0 变为 PID。未修改客体寄存器。GDB 12.1 验证 set remotetimeout unlimited 可用；宿主停住时客体正常等待。日志见 [host.log](./validation/gdb/host.log)、[guest.log](./validation/gdb/guest.log)、[status.log](./validation/gdb/status.log)。助教视频链接在指导书中保留，但未能直接读取视频内容，实际操作以本机验证为准。
+
 ## 六、扩展练习 Challenge：Copy-on-Write
 
 ### 6.1 设计与状态转换
 
-以下是普通 `fork` 的 COW 设计草案，尚待实现和验证。要区分两类信息：VMA 记录该段是否允许用户写入，页表项记录 CPU 此刻能否直接写入。可以给原本可写、暂时受保护的映射设置软件标志 `COW`。原本只读的代码页则保留只读权限，写入时不能转为可写。
+以下是最终实现的 COW 设计。要区分两类信息：VMA 记录该段是否允许用户写入，页表项记录 CPU 此刻能否直接写入。可以给原本可写、暂时受保护的映射设置软件标志 `COW`。原本只读的代码页则保留只读权限，写入时不能转为可写。
 
 | 当前状态 | 事件与条件 | 下一状态和内核操作 |
 |---|---|---|
@@ -387,7 +484,45 @@ Fixture U-mode context: sp=0x80000000 sstatus=0x40020 epc=0x800020
 
 ### 6.2 实现和测试
 
+#### 6.2.1 实现路径
+
+[四段式 COW 提示词](./prompts/2412565/COW_Implementation_Prompt.md)。在 mmu.h 中使用 PTE_SOFT 的 0x100 位作为 PTE_COW，仅解释有效叶子项。COW=1 为默认编译模式，COW=0 保留 eager copy 对照；切换模式先清理构建文件。
+
+fork 时 dup_mmap 仍创建独立的 VMA 和页表。copy_range 把驻留物理页映射给子进程，page_insert 增加引用；原可写的父子 PTE 清 W 并置 COW，刷新父进程 TLB。已是 COW 的页继续共享，真正只读页不设置 COW。写页故障由 do_pgfault 检查 VMA 的逻辑权限，再由 cow_resolve_write 在单 hart 临界区核对当前 PTE 和引用数：多引用时分配新页并复制，page_insert 替换写入方映射；独占时原地恢复 W。成功不推进 epc，原写指令重新执行。内核 copy_to_user 也逐页确保可写权限后才向对应物理页写入。分配失败保留旧映射；退出只解除自己的引用，最后引用才释放物理页。
+
+本实现仅支持驻留用户页面的 COW。现有 FIFO swap 是 Lab3 单 mm 教学自检，不能表示多个地址空间的同一物理页；普通用户地址空间不参与该换页后端，无法复制非驻留项时明确报错。Lab3 自检保留，未宣称通用多进程交换或多 hart 同步。
+
+#### 6.2.2 实际状态转换与计数验证
+
+内核 cow_selftest 建立三个临时 mm，各有独立页表；直接检查物理页标识、权限、引用数及数据内容。它比较两张驻留数据页（一个原可写、一个只读）的 eager copy 与 COW；通过测试专用的显式参数注入一次分配失败，检查 PTE、引用和空闲页数量不变，再执行内核向用户地址写入的分裂路径。原只读映射的写请求被拒绝。其他共享者解除映射后，剩余 COW 页原地恢复写权限。
+
+| 操作 | 实际新增物理页 |
+|---|---:|
+| eager copy 两个数据页 | 4（2 数据页 + 2 页表页） |
+| COW 建立同样的子映射 | 2（仅页表页） |
+| 多引用 COW 写分裂 | 1（数据页） |
+| 独占 COW 恢复写权限 | 0 |
+
+实际串口：`COW page accounting: eager=4 shared=2 split=1 sole=0`；`COW selftest pass: identity refs OOM readonly kernel-write reclaim`。临时页全部释放后，空闲页数量恢复。该结果证明物理共享及独占优化，而不仅是初始变量相等。没有测量可靠的 fork 耗时，故不作速度提升的数值声明。
+
+| 用户测试 | 验证内容 | 结果 |
+|---|---|---|
+| cow_basic | 父子分别写入两页，检查初值和写后隔离 | PASS |
+| cow_multi | 六个子进程独立修改数据，多次共享与等待 | PASS |
+| cow_readonly | 子进程对真正只读页写入被终止，父数据不变 | PASS |
+| cow_wait | waitpid 写回用户退出码不破坏另一个进程的副本 | PASS |
+| cow_reclaim | 24 轮 fork、写入、退出、等待，资源回归初值 | PASS |
+
+每个测试使用真实 U-mode 指令运行，均出现 init check memory pass.，并执行同一内核自检。参见 [cow_basic 串口](./validation/cow/cow_basic.serial.log)、[cow_multi 串口](./validation/cow/cow_multi.serial.log)、[cow_readonly 串口](./validation/cow/cow_readonly.serial.log)、[cow_wait 串口](./validation/cow/cow_wait.serial.log)、[cow_reclaim 串口](./validation/cow/cow_reclaim.serial.log)。基础测试回归见 5.4。
+
 ### 6.3 Dirty COW 竞态风险与修复
+
+Dirty COW（CVE-2016-5195）是 Linux 内存子系统的 COW 竞态，错误地允许原本只读的映射被写入。参考课程指定 [Dirty COW FAQ](https://dirtycow.ninja/) 和 [Red Hat 安全公告](https://access.redhat.com/security/vulnerabilities/DirtyCow)。它提醒我们，写权限与映射所有权不能只在某个早期时刻检查一次；提交页表修改之前仍须保证检查对象有效。
+
+本实验没有 Linux 的完整文件映射、GUP 等路径，也仅验证单 hart，所以不声称复现了真实 CVE。我们使用独立 [COW 状态模型](../code/tests/cow_state_model.py) 验证提交条件：同一映射代际、可写 VMA、COW 状态以及存活引用缺一不可。原检查记录对应旧映射时，重新验证必须拒绝提交；模型也检查只读与零引用状态。运行结果为 `COW state invariant pass: stale generation, readonly, no-live-ref rejected`。模型没有构造真实 Linux 漏洞利用；属于抽象一致性验证。
+
+实际 uCore 的修复策略是在单 hart 中断保护下读取 PTE、确认逻辑写权限和引用数，复制后重新核对 PTE，再使用统一映射接口提交修改。内核自检实际验证非法只读写入和分配失败不会破坏旧映射，并检查多引用写入隔离、独占恢复、最后回收。这是安全不变量的真实测试；尚未实现对真实 CVE 的内核级错误复现和多核竞态压力测试。
+
 
 ## 七、实验问题与总结
 
@@ -402,3 +537,8 @@ Fixture U-mode context: sp=0x80000000 sstatus=0x40020 epc=0x800020
 ### 7.2 本实验列出了多少个目标函数？
 
 按题面四个基础模块逐项计数，模块一有 11 个（异常处理 1 个、分发器 1 个、处理函数 9 个），模块二有 8 个，模块三有 4 个，模块四有 3 个，共 **26 个不同的 C 函数**。例如模块一的 `sys_exit()` 接收系统调用参数，模块四的 `do_exit()` 管理退出时的进程状态，两者分别计数。另有一项点名要求的汇编宏 `RESTORE_ALL`。Lab2/3/4 的迁移和 COW 扩展没有列出固定的新增函数个数；COW 会复用模块三的页表复制路径，并增加对写缺页的处理。
+
+
+### 7.3 实验总结与收获
+
+本实验把 Lab4 的内核线程现场扩展为双向用户态/内核态异常返回，并以系统调用接口连接用户库、Trap 和进程管理。最需要区分的是“程序已经装载”“用户指令已经执行”“进程资源已经回收”这三个验证层次：hello 的打印无法证明页表释放正确，forktest 的通过标记也不能替代 init 的资源断言。COW 则进一步把 VMA 逻辑权限、PTE 硬件权限与物理页引用分开。四段式提示词帮助明确接口依赖与失败条件，验证过程中应通过真实编译、QEMU 串口和 GDB 观察纠正实现，而非只检查生成代码的表面结构。
