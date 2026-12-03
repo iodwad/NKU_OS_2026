@@ -276,19 +276,24 @@ struct Page *get_page(pde_t *pgdir, uintptr_t la, pte_t **ptep_store)
 // note: PT is changed, so the TLB need to be invalidate
 static inline void page_remove_pte(pde_t *pgdir, uintptr_t la, pte_t *ptep)
 {
+    // 解除一条有效映射时，先找到对应物理页，再减少其引用。COW 下同一个物理页可被多个页表指向。
     if (*ptep & PTE_V)
     {
         struct Page *page = pte2page(*ptep);
         page_ref_dec(page);
+        // 只有最后一个引用消失才归还物理页，不能因为父进程退出就释放子进程仍在使用的共享页。
         if (page_ref(page) == 0)
         {
             free_page(page);
         }
+        // 清除 PTE，并刷新对应的 TLB 缓存，避免继续使用已撤销的映射。
         *ptep = 0;
         tlb_invalidate(pgdir, la);
     }
 }
 
+// 按页撤销区间中的数据映射，引用归零的数据页由 page_remove_pte() 释放。
+// 这里不释放页表页本身，下一步 exit_range() 再清理空的下级页表。
 void unmap_range(pde_t *pgdir, uintptr_t start, uintptr_t end)
 {
     assert(start % PGSIZE == 0 && end % PGSIZE == 0);
@@ -310,16 +315,21 @@ void unmap_range(pde_t *pgdir, uintptr_t start, uintptr_t end)
     } while (start != 0 && start < end);
 }
 
+// Sv39 的三级页表：根页表 -> 中间级页表 -> 末级页表 -> 数据页。
+// 撤销数据映射后，末级、中间级页表页也要归还；否则反复 fork/exit 会泄漏页表页。
 void exit_range(pde_t *pgdir, uintptr_t start, uintptr_t end) {
     assert(start % PGSIZE == 0 && end % PGSIZE == 0);
     assert(USER_ACCESS(start, end));
     // LAB5 function3 (2412565): release empty Sv39 page tables.
+    // 一个根项覆盖 NPTEENTRY 个 PTSIZE 区间，即 1 GiB。按根项范围查找可以一次处理整条页表分支。
     uintptr_t span = (uintptr_t)PTSIZE * NPTEENTRY;
     for (uintptr_t va = ROUNDDOWN(start, span); va < end; va += span) {
         pde_t *root = &pgdir[PDX1(va)];
         if (!(*root & PTE_V)) continue;
         // Never release a shared kernel table or a huge-page leaf.
+        // 共享的启动页表分支不能释放；带 R/W/X 的有效项可能是大页叶子，也不能当成下级页表遍历。
         if (*root == boot_pgdir_va[PDX1(va)] || (*root & (PTE_R|PTE_W|PTE_X))) continue;
+        // 把根项中的下级页表物理地址转换成内核虚拟地址，才能访问其内容。
         pde_t *mid = KADDR(PDE_ADDR(*root));
         bool empty = 1;
         for (size_t i = 0; i < NPTEENTRY; ++i) {
@@ -327,16 +337,20 @@ void exit_range(pde_t *pgdir, uintptr_t start, uintptr_t end) {
             if (!(mid[i] & PTE_V) || (mid[i] & (PTE_R|PTE_W|PTE_X))) {
                 empty = 0; continue;
             }
+            // 只有确认中间项指向有效的非叶子页表，才能检查末级表。
             pte_t *leaf = KADDR(PDE_ADDR(mid[i]));
             bool leaf_empty = 1;
             for (size_t j = 0; j < NPTEENTRY; ++j)
                 if (leaf[j] != 0) { leaf_empty = 0; break; }
+            // 整个末级表都为空才能释放对应页表页，并清除指向它的中间级 PTE。
             if (leaf_empty) {
                 struct Page *page = pde2page(mid[i]);
                 mid[i] = 0;
                 free_page(page);
             } else empty = 0;
         }
+        // 中间级表中的每个分支都已清空时，再释放该中间级表并清除根项。
+        // 根页表本身由 put_pgdir() 释放，避免重复回收。
         if (empty) {
             struct Page *page = pde2page(*root);
             *root = 0;
@@ -347,6 +361,9 @@ void exit_range(pde_t *pgdir, uintptr_t start, uintptr_t end) {
 }
 
 
+// copy_range 在父子各自页表之间逐页建立相同的用户虚拟地址映射。
+// share=0 是普通物理页复制（eager copy）；share=1 是 COW 物理页共享。
+// 这与 CLONE_VM 不同：CLONE_VM 直接共享整个 mm，不需要逐页建立独立子页表。
 // LAB5 function3 (2412565): copy_range
 
 int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end,
@@ -354,35 +371,49 @@ int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end,
     assert(start % PGSIZE == 0 && end % PGSIZE == 0);
     assert(USER_ACCESS(start, end));
     for (; start < end; start += PGSIZE) {
+        // 只查询父页表，不创建新的源映射。尚未分配的空洞保持为空洞，之后由合法缺页按需分配。
         pte_t *src = get_pte(from, start, 0);
         if (src == NULL || *src == 0) continue;
         // LAB5: ordinary fork copies resident user leaf pages.
         // Swap slots in the teaching swap backend cannot be duplicated safely.
+        // 本实验没有交换子系统，非零但无效的 PTE 不能当成驻留物理页复制。
         if (!(*src & PTE_V)) return -E_UNIMP;
+        // 源项必须是用户可访问的有效叶子，不能把下级页表或内核映射误当数据页。
         if (!(*src & PTE_U) || !(*src & (PTE_R | PTE_X))) return -E_INVAL;
+        // 只提取需要继承的访问权限与软件 COW 标志；pte2page 根据 PPN 找到物理页描述符。
         uint32_t perm = *src & (PTE_USER | PTE_COW);
         struct Page *page = pte2page(*src);
         // LAB5 Challenge (2412565): copy-on-write sharing
+        // COW：子进程映射同一个物理页，但有自己的 PTE。
+        // 对于原本可写的页，父子都清除 W 并标记 COW；本来只读的页仍只读，不添加 COW。
         if (share) {
             // Parent mm is locked by copy_mm. Single-hart interrupt protection
             // covers both the new reference and removal of the old write right.
             bool flag;
             local_intr_save(flag);
+            // 先构造子 PTE 权限。已是 COW 的源页保留 COW 标志，真正的只读页不增加 COW 标志。
             if (perm & PTE_W) perm = (perm & ~PTE_W) | PTE_COW;
+            // page_insert 建立子映射并增加 page_ref。只有子映射成功后，才将父映射降为写保护。
             int ret = page_insert(to, page, start, perm);
             if (ret == 0 && (*src & PTE_W)) {
+                // 父 PTE 的写权限也必须撤销，否则父进程仍能直接写共享页，破坏子进程看到的内容。
+                // 修改后刷新 TLB，防止父进程沿用缓存中的可写权限。
                 *src = (*src & ~PTE_W) | PTE_COW;
                 tlb_invalidate(from, start);
             }
             local_intr_restore(flag);
+            // 建立子映射失败时传回错误，外层 copy_mm 清理此前已经完成的子映射。
             if (ret != 0) return ret;
             continue;
         }
         // Eager-copy reference mode: an original COW mapping is logically writable.
+        // 普通复制：若源页有 COW 标志，说明逻辑上原本可写。新页不再共享，可恢复 W 并去掉 COW。
         if (perm & PTE_COW) perm = (perm & ~PTE_COW) | PTE_W;
+        // 申请一个新物理页，并复制 PGSIZE 字节的数据。父子虚拟地址相同，但物理页不同。
         struct Page *npage = alloc_page();
         if (npage == NULL) return -E_NO_MEM;
         memcpy(page2kva(npage), page2kva(page), PGSIZE);
+        // 将新物理页装入子页表；映射失败时新页尚未被成功引用，直接释放。
         int ret = page_insert(to, npage, start, perm);
         if (ret != 0) {
             free_page(npage);
@@ -403,11 +434,13 @@ void page_remove(pde_t *pgdir, uintptr_t la) {
     }
 }
 
+// 建立/替换一条页映射。COW 的共享、写分裂及普通复制都复用这个接口统一管理 page_ref。
 int page_insert(pde_t *pgdir, struct Page *page, uintptr_t la, uint32_t perm) {
     pte_t *ptep = get_pte(pgdir, la, 1);
     if (ptep == NULL) {
         return -E_NO_MEM;
     }
+    // 先增加新页引用，再检查旧映射：同一物理页仅更新权限，抵消重复增加的引用；不同页则解除旧映射。
     page_ref_inc(page);
     if (*ptep & PTE_V) {
         struct Page *p = pte2page(*ptep);
@@ -417,6 +450,7 @@ int page_insert(pde_t *pgdir, struct Page *page, uintptr_t la, uint32_t perm) {
             page_remove_pte(pgdir, la, ptep);
         }
     }
+    // 最后写入新 PPN 和权限，刷新 TLB。调用者决定是否保留 PTE_COW。
     *ptep = pte_create(page2ppn(page), PTE_V | perm);
     tlb_invalidate(pgdir, la);
     return 0;

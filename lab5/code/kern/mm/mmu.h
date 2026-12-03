@@ -80,7 +80,10 @@
 #define PTE_D 0x080    // Dirty
 #define PTE_SOFT 0x300 // Reserved for Software
 // LAB5 Challenge (2412565): COW software flag
+// Sv39 的 RSW 位由软件使用，硬件不会把它解释成写权限。
+// 用 bit 8 标记原本可写但为 COW 暂时清 W 的页。真正只读页不应设置此位。
 #define PTE_COW 0x100 // RSW bit 8: originally writable, shared read-only
+// 默认使用 COW；Makefile 的 COW=0 可切换普通复制作为对照。切换构建选项时需要重新构建。
 #ifndef LAB5_COW
 #define LAB5_COW 1
 #endif

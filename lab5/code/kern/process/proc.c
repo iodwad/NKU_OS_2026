@@ -176,12 +176,15 @@ get_proc_name(struct proc_struct *proc)
 static void
 set_links(struct proc_struct *proc)
 {
+    // 把新 PCB 加入全局进程表，供调度器遍历。再把它插入父进程的子进程链表。
     list_add(&proc_list, &(proc->list_link));
+    // 新创建的是最年轻的子进程，没有更年轻的兄弟。optr 接到原来的最新子进程。
     proc->yptr = NULL;
     if ((proc->optr = proc->parent->cptr) != NULL)
     {
         proc->optr->yptr = proc;
     }
+    // 让父进程的 cptr 指向新的链表头；只有正式登记进程后才增加全局进程数。
     proc->parent->cptr = proc;
     nr_process++;
 }
@@ -190,6 +193,7 @@ set_links(struct proc_struct *proc)
 static void
 remove_links(struct proc_struct *proc)
 {
+    // wait 回收僵尸进程时，先从全局表摘除，再接好两侧兄弟指针。
     list_del(&(proc->list_link));
     if (proc->optr != NULL)
     {
@@ -201,6 +205,7 @@ remove_links(struct proc_struct *proc)
     }
     else
     {
+        // 没有更年轻的兄弟，说明被删除的是父进程 cptr 指向的链表头。
         proc->parent->cptr = proc->optr;
     }
     nr_process--;
@@ -260,6 +265,7 @@ get_pid(void)
 static void
 forkret(void)
 {
+    // 新进程首次被调度时，从自己的 trapframe 恢复寄存器，再由 sret 进入用户态或内核线程入口。
     forkrets(current->tf);
 }
 
@@ -267,6 +273,7 @@ forkret(void)
 static void
 hash_proc(struct proc_struct *proc)
 {
+    // 按 PID 哈希值插入桶。find_proc() 只需遍历对应桶，并比较真实 PID 来处理哈希冲突。
     list_add(hash_list + pid_hashfn(proc->pid), &(proc->hash_link));
 }
 
@@ -389,16 +396,21 @@ put_pgdir(struct mm_struct *mm)
 
 static int
 copy_mm(uint32_t clone_flags, struct proc_struct *proc) {
+    // copy_mm 决定新进程使用哪一个地址空间。它不同于 copy_thread，后者只负责执行现场。
     struct mm_struct *mm, *oldmm = current->mm;
 
+    // 父进程没有用户 mm 时，alloc_proc() 已让子进程使用 boot_pgdir_pa；不必创建用户页表。
     /* current is a kernel thread */
     if (oldmm == NULL) {
         return 0;
     }
+    // CLONE_VM 表示共享整个 mm：同一个 VMA 链表、同一个根页表，修改映射对双方可见。
+    // 普通 fork 即使开启 COW，也有各自的 mm 和页表，只有数据物理页可能暂时共享。
     if (clone_flags & CLONE_VM) {
         mm = oldmm;
         goto good_mm;
     }
+    // 普通 fork：先创建独立 mm，再申请根页表；失败时还未把它挂到子进程上。
     int ret = -E_NO_MEM;
     if ((mm = mm_create()) == NULL) {
         goto bad_mm;
@@ -406,6 +418,7 @@ copy_mm(uint32_t clone_flags, struct proc_struct *proc) {
     if ((ret = setup_pgdir(mm)) != 0) {
         goto bad_pgdir_cleanup_mm;
     }
+    // 复制期间持有父 mm 的锁。dup_mmap() 逐 VMA 建立子进程的虚拟区间和页面映射。
     lock_mm(oldmm);
     {
         ret = dup_mmap(mm, oldmm);
@@ -416,11 +429,16 @@ copy_mm(uint32_t clone_flags, struct proc_struct *proc) {
         goto bad_dup_cleanup_mmap;
     }
 
+// 共享路径和复制路径在这里汇合。一个 PCB 持有 mm 就增加一次地址空间引用。
+// 注意 mm_count 统计共享整个地址空间的进程数，page_ref 统计物理页映射等引用，两者不是一回事。
 good_mm:
     mm_count_inc(mm);
     proc->mm = mm;
+    // mm->pgdir 是供内核访问的虚拟地址，PCB 中的 pgdir 是供 lsatp() 使用的物理地址。
     proc->pgdir = PADDR(mm->pgdir);
     return 0;
+// 按实际已申请资源回滚：先解除已建立的用户映射和空的下级页表，再释放根页表、VMA 与 mm。
+// COW 复制中若部分父 PTE 已被降为只读，失败不一定立即恢复父 PTE；独占页下次写时可直接恢复。
 bad_dup_cleanup_mmap:
     exit_mmap(mm);
     put_pgdir(mm);
@@ -438,10 +456,14 @@ copy_thread(struct proc_struct *proc, uintptr_t esp, struct trapframe *tf) {
     *(proc->tf) = *tf;
 
     // Set a0 to 0 so a child process knows it's just forked
+    // 子进程的返回值必须是 0。父进程的返回值由 syscall() 写为 do_fork() 返回的子 PID。
+    // 父子的 epc 都继承已经跳过 ecall 的返回地址，所以子进程不会再执行一次 fork 的 ecall。
     proc->tf->gpr.a0 = 0;
     // kernel_thread() 传入 esp=0，首次恢复 sp 时使用新内核栈上的地址。
     proc->tf->gpr.sp = (esp == 0) ? (uintptr_t)proc->tf : esp;
 
+    // context 用于第一次 switch_to()，ra 指向 forkret，sp 指向子进程内核栈上的 Trap Frame。
+    // forkret -> forkrets -> __trapret -> RESTORE_ALL -> sret，与普通异常返回共用恢复路径。
     proc->context.ra = (uintptr_t)forkret;
     proc->context.sp = (uintptr_t)(proc->tf);
 }
@@ -502,11 +524,15 @@ copy_thread(struct proc_struct *proc, uintptr_t esp, struct trapframe *tf) {
 
 
 
+// do_fork 是创建内核线程与用户子进程的公共入口。调用者准备 clone_flags、初始栈和 trapframe。
+// 顺序：申请 PCB -> 分配内核栈 -> 复制/共享 mm -> 构造现场 -> 登记 PID 和亲属关系 -> 唤醒。
+// 在前四步失败时不应让未完成初始化的进程出现在调度器中。
 // LAB5 function3 (2412565): process duplication
 int
 do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf) {
     int ret = -E_NO_FREE_PROC;
     struct proc_struct *proc;
+    // 进程数已经达到上限时直接失败，避免分配新的 PCB。
     if (nr_process >= MAX_PROCESS) {
         goto fork_out;
     }
@@ -544,36 +570,49 @@ do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf) {
     *    update step 1: set child proc's parent to current process, make sure current process's wait_state is 0
     *    update step 5: insert proc_struct into hash_list && proc_list, set the relation links of process
     */
+    // 1. 分配初始化后的 PCB，此时 state=PROC_UNINIT，尚未被调度。
     if ((proc = alloc_proc()) == NULL) {
         goto fork_out;
     }
 
+    // Lab5 新增父子关系：父进程随后可通过 waitpid() 等待这个子进程；父退出时还要接管孤儿。
+    // 当前进程正在执行 fork，不能同时处于等待子进程的睡眠状态。
     proc->parent = current; //change in lab5, hint: why a process need to know who's its parent?
     assert(current->wait_state == 0);
 
+    // 2. 每个进程都需要自己的内核栈，即使是共享用户 mm 的线程也不例外。
+    // 申请失败时只需释放前一步创建的 PCB。
     if (setup_kstack(proc) != 0) {
         goto bad_fork_cleanup_proc;
     }
+    // 3. 准备地址空间。普通 fork 根据 LAB5_COW 选择直接复制物理页或写时复制。
+    // copy_mm 已清理自身失败过程中分配的 mm，do_fork 只需继续回收内核栈与 PCB。
     if ((ret = copy_mm(clone_flags, proc)) != 0) {
         goto bad_fork_cleanup_kstack;
     }
+    // 4. 在子进程独立内核栈上构造 Trap Frame 和 context，保证以后能够第一次运行。
     copy_thread(proc, stack, tf);
 
     bool intr_flag;
     local_intr_save(intr_flag);
     {
+        // 5. 在关中断的临界区分配唯一 PID、插入哈希表和全局/亲属链表。
+        // 本实验为单核，防止中断引起调度而观察到只登记了一半的进程。
         proc->pid = get_pid();
         hash_proc(proc);
         set_links(proc); //change in lab5, hint: why we need process list based on hash(pid)?
     }
     local_intr_restore(intr_flag);
 
+    // 6. 所有必要资源和管理关系均已建立，才将子进程置为 PROC_RUNNABLE。
+    // 7. 向父进程返回子 PID。子进程的 0 由 copy_thread() 预先写入，二者不会共用同一个返回现场。
     wakeup_proc(proc);
 
     ret = proc->pid;
 fork_out:
     return ret;
 
+// 失败路径按申请的逆序回收；PCB 尚未登记时不需要修改 PID 哈希表或进程数。
 bad_fork_cleanup_kstack:
     put_kstack(proc);
 bad_fork_cleanup_proc:
@@ -581,9 +620,12 @@ bad_fork_cleanup_proc:
     goto fork_out;
 }
 
+// do_exit 负责当前进程退出，不返回原程序。与 do_wait 的分工是：
+// exit 释放用户地址空间、保留退出码并进入僵尸态；wait 负责最后回收 PCB 和内核栈。
 // LAB5 function4 (2412565): exit and resource release
 int
 do_exit(int error_code) {
+    // idleproc 是无其他任务时的调度兜底，initproc 负责启动及收养、回收孤儿，二者不能正常退出。
     if (current == idleproc) {
         panic("idleproc exit.\n");
     }
@@ -591,37 +633,49 @@ do_exit(int error_code) {
         panic("initproc exit.\n");
     }
     bool intr_flag;
+    // 退出时会同时修改 mm、进程状态、亲属关系和唤醒状态，单核环境下关中断保护整个过程。
     struct proc_struct *proc;
     local_intr_save(intr_flag);
     struct mm_struct *mm = current->mm;
+    // 1. 先切换到启动内核页表，再放弃用户 mm。
+    // 否则释放当前正在由 satp 使用的页表后，CPU 继续取指或访问内核栈可能使用失效映射。
     if (mm != NULL) {
         lsatp(boot_pgdir_pa);
         asm volatile("sfence.vma" ::: "memory");
         current->pgdir = boot_pgdir_pa;
         current->mm = NULL;
+        // 2. mm_count 减到 0 才销毁地址空间；CLONE_VM 的其他线程仍持有引用时不能释放。
+        // exit_mmap 解除数据页映射并清理下级页表。COW 数据页引用归零时才释放物理页。
+        // 随后 put_pgdir 释放根页表，mm_destroy 释放 VMA 和 mm 对象。
         if (mm_count_dec(mm) == 0) {
             exit_mmap(mm);
             put_pgdir(mm);
             mm_destroy(mm);
         }
     }
+    // 3. 保存退出码供父进程读取，标记僵尸态，不再被作为可运行进程选择。
+    // 此时 PCB、PID 和内核栈仍存在，nr_process 也没有减少，必须等父进程 wait。
     current->exit_code = error_code;
     current->state = PROC_ZOMBIE;
     {
         proc = current->parent;
+        // 4. 如果父进程正在等待子进程退出，将它唤醒。父进程恢复后重新检查子进程状态。
         if (proc->wait_state == WT_CHILD) {
             wakeup_proc(proc);
         }
+        // 5. 当前进程可能还有未退出或已退出但未回收的子进程。逐一从当前子链摘出，交由 initproc 接管。
         while (current->cptr != NULL) {
             proc = current->cptr;
             current->cptr = proc->optr;
     
+            // 将被收养的子进程插入 initproc 的子链表头，同时更新 parent、optr、yptr。
             proc->yptr = NULL;
             if ((proc->optr = initproc->cptr) != NULL) {
                 initproc->cptr->yptr = proc;
             }
             proc->parent = initproc;
             initproc->cptr = proc;
+            // 如果被收养的进程已经是僵尸，且 init 正在等待子进程，需要及时唤醒 init 来回收它。
             if (proc->state == PROC_ZOMBIE) {
                 if (initproc->wait_state == WT_CHILD) {
                     wakeup_proc(initproc);
@@ -629,6 +683,8 @@ do_exit(int error_code) {
             }
         }
     }
+    // 6. 当前正在自己的内核栈上运行，不能在这里 kfree PCB 或 put_kstack。
+    // 切换出去后由父进程完成回收。僵尸不应再次被调度，若返回到这里说明调度逻辑出错。
     schedule();
     local_intr_restore(intr_flag);
     panic("do_exit will not return!! %d.\n", current->pid);
@@ -909,9 +965,12 @@ do_execve(const char *name, size_t len, unsigned char *binary, size_t size) {
     return 0;
 }
 
+// 主动让出 CPU：只设置重新调度请求，不进入睡眠，也不改变资源归属。
+// 外层 trap() 在返回用户态前看到 need_resched 后调用 schedule()。
 // LAB5 function4 (2412565): yield
 int
 do_yield(void) {
+    // 当前进程仍可运行；如果没有其他可运行进程，调度器仍可能选择当前进程。
     current->need_resched = 1;
     return 0;
 }
@@ -998,20 +1057,29 @@ do_wait(int pid, int *code_store) {
     }
 }
 
+// kill(pid) 不是直接销毁目标，而是向目标发出退出请求。目标在合适的内核路径执行 do_exit。
+// 与 exit 的区别：exit 主动结束自己；kill 可以请求其他有效进程退出。
 // LAB5 function4 (2412565): terminate process
 int
 do_kill(int pid) {
     bool intr_flag;
     local_intr_save(intr_flag);
+    // 关中断后按 PID 查找目标，防止查找、检查状态及设置标志期间被调度打断。默认返回非法参数。
     struct proc_struct *proc = find_proc(pid);
     int ret = -E_INVAL;
+    // 只有存在且不是受保护的 idle/init、也尚未成为僵尸的进程才能接受新的终止请求。
     if (proc != NULL && proc != idleproc && proc != initproc &&
         proc->state != PROC_ZOMBIE) {
+        // 已经收到退出请求时返回 -E_KILLED，避免重复提交。
         if (proc->flags & PF_EXITING) ret = -E_KILLED;
         else {
+            // PF_EXITING 是标志位，不等于已经进入 PROC_ZOMBIE。
+            // 目标若处于可中断睡眠，先唤醒，使其有机会检查退出请求；不可中断等待不能强行唤醒。
             proc->flags |= PF_EXITING;
             if (proc->state == PROC_SLEEPING && (proc->wait_state & WT_INTERRUPTED))
                 wakeup_proc(proc);
+            // 0 表示终止请求已接受，不保证目标此刻已退出或被父进程回收。
+            // trap() 的用户返回检查与 do_wait() 的等待循环均会处理 PF_EXITING。
             ret = 0;
         }
     }

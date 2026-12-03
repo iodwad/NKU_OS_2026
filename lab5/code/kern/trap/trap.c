@@ -269,10 +269,12 @@ void trap(struct trapframe *tf)
         current->tf = otf;
         if (!in_kernel)
         {
+            // 用户态返回前检查退出请求。kill 只设置 PF_EXITING，这里让目标进程自己进入 do_exit。
             if (current->flags & PF_EXITING)
             {
                 do_exit(-E_KILLED);
             }
+            // yield 或时钟中断设置 need_resched；这里在返回用户态前统一调用 schedule，切换或继续当前可运行进程。
             if (current->need_resched)
             {
                 schedule();

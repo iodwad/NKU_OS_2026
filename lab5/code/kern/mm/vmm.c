@@ -202,15 +202,18 @@ out:
     return ret;
 }
 
+// 按 VMA 粒度复制父进程地址空间。VMA 描述逻辑区间/权限，copy_range 才负责实际页表和物理页。
 // LAB5 function3 (2412565): dup_mmap
 
 int
 dup_mmap(struct mm_struct *to, struct mm_struct *from) {
     assert(to != NULL && from != NULL);
+    // 从父 VMA 链表尾部向前遍历。insert_vma_struct() 按虚拟地址顺序登记到子 mm 中。
     list_entry_t *list = &(from->mmap_list), *le = list;
     while ((le = list_prev(le)) != list) {
         struct vma_struct *vma, *nvma;
         vma = le2vma(le, list_link);
+        // 创建独立 VMA 对象，起止地址与逻辑权限继承父进程，不能直接把父 VMA 指针挂到子链表。
         nvma = vma_create(vma->vm_start, vma->vm_end, vma->vm_flags);
         if (nvma == NULL) {
             return -E_NO_MEM;
@@ -218,6 +221,8 @@ dup_mmap(struct mm_struct *to, struct mm_struct *from) {
 
         insert_vma_struct(to, nvma);
 
+        // 默认 LAB5_COW=1：子页表共享物理页；编译 COW=0 则立即复制物理页。
+        // 无论哪种方式，普通 fork 均使用独立 mm、VMA 和页表。失败交给 copy_mm 统一清理。
         bool share = LAB5_COW;
         int ret = copy_range(to->pgdir, from->pgdir, vma->vm_start, vma->vm_end, share);
         if (ret != 0) return ret;
@@ -228,6 +233,8 @@ dup_mmap(struct mm_struct *to, struct mm_struct *from) {
 
 
 
+// 只在没有其他进程持有此 mm 时撤销所有用户映射。
+// 先释放数据页引用，再清理空的页表分支；根页表与 VMA 对象由外层分别释放。
 void
 exit_mmap(struct mm_struct *mm) {
     assert(mm != NULL && mm_count(mm) == 0);
@@ -239,6 +246,7 @@ exit_mmap(struct mm_struct *mm) {
     }
     // All data mappings have been removed. Also recover empty page-table
     // branches created before a failed page_insert.
+    // 按整个用户范围清理，而不只看已有 VMA；也能回收 get_pte/page_insert 中途失败留下的空页表。
     exit_range(pgdir, USERBASE, USERTOP);
 }
 
@@ -266,16 +274,21 @@ bool
 copy_to_user(struct mm_struct *mm, void *dst, const void *src, size_t len) {
     if (!user_mem_check(mm, (uintptr_t)dst, len, 1)) return 0;
     if (mm == NULL) { memcpy(dst, src, len); return 1; }
+    // 用户缓冲区可能跨越多个页面。逐页检查映射后再通过 page2kva 写入对应物理页。
     uintptr_t va = (uintptr_t)dst;
     while (len != 0) {
         pte_t *pte = get_pte(mm->pgdir, va, 0);
+        // 合法 VMA 的 PTE 可能还未建立，也可能因 COW 临时失去 W。
+        // 先执行写缺页处理，再重新取得 PTE，确保真正写入的是写入方自己的页面。
         if (pte == NULL || (*pte & (PTE_V|PTE_W)) != (PTE_V|PTE_W)) {
             if (do_pgfault(mm, CAUSE_STORE_PAGE_FAULT, va) != 0) return 0;
             pte = get_pte(mm->pgdir, va, 0);
         }
+        // 故障处理后再次验证有效、用户可访问且可写。不能绕开页表权限直接用内核直映地址写共享页。
         if (pte == NULL || (*pte & (PTE_V|PTE_U|PTE_W)) != (PTE_V|PTE_U|PTE_W)) return 0;
         size_t n = PGSIZE - PGOFF(va);
         if (n > len) n = len;
+        // n 不超过当前页剩余空间与待复制长度。当前页写完后再检查下一页。
         memcpy((char *)page2kva(pte2page(*pte)) + PGOFF(va), src, n);
         va += n; src = (const char *)src + n; len -= n;
     }
@@ -369,6 +382,7 @@ check_vma_struct(void)
 }
 bool
 user_mem_check(struct mm_struct *mm, uintptr_t addr, size_t len, bool write) {
+    // 先检查空区间和 addr+len 溢出，再逐 VMA 验证整个用户地址范围及读写权限。
     if (len == 0 || len > (uintptr_t)-1 - addr) return 0;
     if (mm != NULL) {
         if (!USER_ACCESS(addr, addr + len)) {
@@ -380,9 +394,11 @@ user_mem_check(struct mm_struct *mm, uintptr_t addr, size_t len, bool write) {
             if ((vma = find_vma(mm, start)) == NULL || start < vma->vm_start) {
                 return 0;
             }
+            // VMA 的逻辑写权限与 PTE_W 不同：COW 页的 VMA 仍允许写，实际写前需先解决 COW。
             if (!(vma->vm_flags & ((write) ? VM_WRITE : VM_READ))) {
                 return 0;
             }
+            // 栈最低一页作为保护页，不允许通过用户写入接口访问。
             if (write && (vma->vm_flags & VM_STACK)) {
                 if (start < vma->vm_start + PGSIZE) { //check stack start & size
                     return 0;
@@ -396,40 +412,57 @@ user_mem_check(struct mm_struct *mm, uintptr_t addr, size_t len, bool write) {
 }
 
 volatile unsigned int pgfault_num=0;
+// COW 状态转换：私有可写 -> fork 共享只读并标记 COW -> 写缺页。
+// 若 page_ref>1，复制新页并替换写入方映射；若 page_ref==1，原地恢复 W。
+// 真正的只读页没有 PTE_COW，也没有合法 VMA 写权限，不能借缺页变为可写。
 // LAB5 Challenge (2412565): resolve COW write faults
 static int
 cow_resolve_write(struct mm_struct *mm, uintptr_t addr, bool force_oom) {
     bool flag;
+    // 在单 hart 环境中关中断，保护读取旧 PTE、检查引用、复制页面与提交新映射这一过程。
+    // force_oom 是自检用的分配失败开关，正常缺页传 0。
     local_intr_save(flag);
     int ret = -E_INVAL;
     struct vma_struct *vma = find_vma(mm, addr);
     pte_t *ptep = get_pte(mm->pgdir, addr, 0);
+    // 必须同时满足：地址属于可写 VMA，PTE 有效、用户可访问、带 COW、可读且当前不可写。
+    // 不能仅凭 PTE_W=0 就将真正的只读页恢复为可写。
     if (vma == NULL || addr < vma->vm_start || addr >= vma->vm_end ||
         !(vma->vm_flags & VM_WRITE) || ptep == NULL ||
         (*ptep & (PTE_V|PTE_U|PTE_COW|PTE_W|PTE_R)) !=
         (PTE_V|PTE_U|PTE_COW|PTE_R)) goto out;
+    // 保存检查过的旧 PTE，取得源物理页。有效映射必须持有至少一个物理页引用。
     pte_t old = *ptep;
     struct Page *page = pte2page(old);
     assert(page_ref(page) > 0);
     if (page_ref(page) == 1) {
+        // 独占优化：只有自己使用原物理页时直接置 W、清 COW。无需分配新页，引用计数不变。
         *ptep = (old | PTE_W) & ~PTE_COW;
         tlb_invalidate(mm->pgdir, addr);
         ret = 0;
         goto out;
     }
+    // 仍有其他共享者时，申请私有数据页。分配失败返回 -E_NO_MEM，不修改旧 PTE 或引用计数。
     struct Page *newpage = force_oom ? NULL : alloc_page();
     if (newpage == NULL) { ret = -E_NO_MEM; goto out; }
+    // 复制整页原有内容，使写入方先看到相同的数据，再在自己的页上重试原写指令。
     memcpy(page2kva(newpage), page2kva(page), PGSIZE);
     // The interrupt-protected single-hart operation keeps the source alive.
     // Revalidate before replacing; failure preserves old content and mapping.
+    // 提交之前再次确认旧映射仍是之前检查的 PTE，若不一致就释放新页并放弃此次更新。
+    // 单核关中断与再次校验体现了状态检查和提交一致性的设计思路；多核仍需要锁和跨核 TLB 同步。
     if (*ptep != old) { free_page(newpage); goto out; }
+    // 新映射继承用户权限并恢复 W，不再保留 PTE_COW。page_insert 增加新页引用、减少旧页引用并刷新 TLB。
     ret = page_insert(mm->pgdir, newpage, addr, (old & PTE_USER) | PTE_W);
     if (ret != 0) free_page(newpage);
+// 所有正常或错误路径都经 out 恢复进入临界区前的中断状态。
 out:
     local_intr_restore(flag);
     return ret;
 }
 
+// 缺页处理并不等于 COW。先检查地址和 VMA 权限，再区分尚未分配的页、COW 写保护和其他非法访问。
+// 成功处理后保留原 epc，让 CPU 重新执行产生缺页的指令。
 int
 do_pgfault(struct mm_struct *mm, uint_t error_code, uintptr_t addr) {
     if (mm == NULL || mm->pgdir == NULL) return -E_INVAL;
@@ -437,26 +470,32 @@ do_pgfault(struct mm_struct *mm, uint_t error_code, uintptr_t addr) {
     pgfault_num++;
     if (vma == NULL || addr < vma->vm_start || addr >= vma->vm_end)
         return -E_INVAL;
+    // 根据异常原因区分写内存、取指、读内存，再检查 VMA 是否允许相应操作。
     bool write = error_code == CAUSE_STORE_PAGE_FAULT;
     bool exec = error_code == CAUSE_FETCH_PAGE_FAULT;
     if (write ? !(vma->vm_flags & VM_WRITE) :
         (exec ? !(vma->vm_flags & VM_EXEC) : !(vma->vm_flags & VM_READ)))
         return -E_INVAL;
+    // 即使栈 VMA 覆盖该地址，最底部保护页仍不允许被按需映射。
     if ((vma->vm_flags & VM_STACK) && addr < vma->vm_start + PGSIZE)
         return -E_INVAL;
     uint32_t perm = PTE_U | PTE_V;
     if (vma->vm_flags & VM_READ) perm |= PTE_R;
     if (vma->vm_flags & VM_WRITE) perm |= PTE_R | PTE_W;
     if (vma->vm_flags & VM_EXEC) perm |= PTE_X;
+    // 页故障地址可能位于页内任意位置；按页对齐后找到或创建末级 PTE 所在的页表。
     addr = ROUNDDOWN(addr, PGSIZE);
     pte_t *ptep = get_pte(mm->pgdir, addr, 1);
     if (ptep == NULL) return -E_NO_MEM;
+    // 情况一：合法 VMA 中尚未分配的页面。申请物理页并清零建立映射，例如用户栈按需增长。
     if (*ptep == 0) {
         struct Page *page = pgdir_alloc_page(mm->pgdir, addr, perm);
         if (page == NULL) return -E_NO_MEM;
         memset(page2kva(page), 0, PGSIZE);
         return 0;
     }
+    // 情况二：页面已经驻留，写入因 COW 保护失败。只允许合法的 COW 写故障进入专门处理函数。
+    // 情况三：其他权限冲突、非驻留的非零 PTE 等均返回错误；本实验不支持换出页处理。
     // A present page with an incompatible permission is not a swap entry.
     if (*ptep & PTE_V) {
         // LAB5 Challenge (2412565): handle write-protected COW pages
@@ -467,12 +506,15 @@ do_pgfault(struct mm_struct *mm, uint_t error_code, uintptr_t addr) {
     return -E_INVAL;
 }
 
+// 内核自检直接检查物理页身份、权限位、引用计数和空闲页数量，而不仅靠用户变量的结果判断。
+// 在同一次自检中对照 copy_range 的 share=0 立即复制与 share=1 共享，再覆盖多引用写分裂、独占优化、OOM 与只读拒绝。
 // LAB5 Challenge (2412565): COW self-test
 void
 cow_selftest(void) {
 #if LAB5_COW
     size_t initial = nr_free_pages();
     unsigned int saved_faults = pgfault_num;
+    // 三个临时 mm 模拟多个地址空间，各有独立根页表和两个 VMA。测试对象不挂入实际 PCB。
     struct mm_struct m[3];
     struct vma_struct v[3][2];
     struct Page *roots[3];
@@ -492,6 +534,7 @@ cow_selftest(void) {
             insert_vma_struct(&m[i], &v[i][j]);
         }
     }
+    // 准备两张数据页：va 对应可写页，初值 17；va+PGSIZE 对应真正只读页。
     struct Page *data = alloc_page(), *ro = alloc_page();
     assert(data != NULL && ro != NULL);
     memset(page2kva(data), 0, PGSIZE); memset(page2kva(ro), 0, PGSIZE);
@@ -499,15 +542,18 @@ cow_selftest(void) {
     assert(page_insert(m[0].pgdir, data, va, PTE_U|PTE_R|PTE_W) == 0);
     assert(page_insert(m[0].pgdir, ro, va+PGSIZE, PTE_U|PTE_R) == 0);
     size_t before = nr_free_pages();
+    // 对照组：普通复制需要两张新数据页和下级页表。检查物理页确实不同，撤销后空闲页数恢复。
     assert(copy_range(m[1].pgdir, m[0].pgdir, va, va+2*PGSIZE, 0) == 0);
     size_t eager = before - nr_free_pages();
     assert(get_page(m[1].pgdir, va, NULL) != data);
     exit_mmap(&m[1]);
     assert(nr_free_pages() == before);
+    // COW 组：只建立子页表，数据页共享。与普通复制相比少申请两张数据页。
     assert(copy_range(m[1].pgdir, m[0].pgdir, va, va+2*PGSIZE, 1) == 0);
     size_t shared = before - nr_free_pages();
     assert(eager == shared + 2);
     assert(copy_range(m[2].pgdir, m[0].pgdir, va, va+2*PGSIZE, 1) == 0);
+    // 三个 mm 分别映射两张源页，因此每页引用数应为 3。可写源页被降为 COW，真正只读页不设 COW。
     assert(page_ref(data) == 3 && page_ref(ro) == 3);
     for (int i = 0; i < 3; ++i) {
         pte_t *p = get_pte(m[i].pgdir, va, 0);
@@ -517,24 +563,31 @@ cow_selftest(void) {
     }
     pte_t old = *get_pte(m[1].pgdir, va, 0);
     before = nr_free_pages();
+    // 模拟写分裂时内存不足，确认旧 PTE、原页引用计数与空闲页数都未改变。
     assert(cow_resolve_write(&m[1], va, 1) == -E_NO_MEM);
     assert(*get_pte(m[1].pgdir, va, 0) == old && page_ref(data) == 3);
     assert(nr_free_pages() == before);
     // Kernel-to-user write must also split a shared COW page.
+    // 内核向用户地址写入 93：必须触发 COW 分裂，不能直接修改其他 mm 共享的值 17。
     int changed = 93;
     assert(copy_to_user(&m[1], (void *)va, &changed, sizeof(changed)));
     struct Page *copy = get_page(m[1].pgdir, va, NULL);
     assert(copy != data && *(int *)page2kva(copy) == 93);
     assert(*(int *)page2kva(data) == 17 && page_ref(data) == 2);
+    // 多引用分裂应只新增一张数据页。页表原本已存在，不需要再分配下级页表。
     size_t split = before - nr_free_pages();
     assert(split == 1);
+    // 尝试写真正只读的页，应该拒绝而不是通过 COW 恢复 W。
     assert(do_pgfault(&m[1], CAUSE_STORE_PAGE_FAULT, va+PGSIZE) == -E_INVAL);
+    // 移除第三个地址空间的映射后，原可写页只剩 m[0] 的引用。
     exit_mmap(&m[2]);
     assert(page_ref(data) == 1);
     before = nr_free_pages();
+    // 独占 COW 页再写，直接恢复 W：物理页身份不变、空闲页数量不变，新增数据页为 0。
     assert(do_pgfault(&m[0], CAUSE_STORE_PAGE_FAULT, va) == 0);
     assert(nr_free_pages() == before && get_page(m[0].pgdir, va, NULL) == data);
     assert((*get_pte(m[0].pgdir, va, 0) & (PTE_W|PTE_COW)) == PTE_W);
+    // 最后撤销所有测试映射并释放根页表。空闲页总数必须恢复到自检前的初值。
     exit_mmap(&m[0]); exit_mmap(&m[1]);
     for (int i = 0; i < 3; ++i) free_page(roots[i]);
     assert(nr_free_pages() == initial);
