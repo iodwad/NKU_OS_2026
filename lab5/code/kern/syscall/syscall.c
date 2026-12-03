@@ -7,6 +7,7 @@
 #include <vmm.h>
 #include <pmm.h>
 
+// LAB5 function1 (2411560): syscall handlers and dispatch
 static int
 sys_exit(uint64_t arg[]) {
     int error_code = (int)arg[0];
