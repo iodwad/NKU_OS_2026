@@ -120,6 +120,7 @@ _restore_context:
 
     .globl __alltraps
 __alltraps:
+    /* U 态 ecall 触发 Trap 后，保存用户寄存器和 CSR，形成 trapframe。 */
     SAVE_ALL
 
     move  a0, sp
@@ -128,8 +129,8 @@ __alltraps:
 
     .globl __trapret
 __trapret:
+    /* 恢复现场，包括返回值 a0 和返回地址 sepc，再由 sret 恢复执行。 */
     RESTORE_ALL
-    # return from supervisor call
     sret
  
     .globl forkrets

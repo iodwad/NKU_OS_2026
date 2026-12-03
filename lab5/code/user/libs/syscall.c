@@ -3,6 +3,7 @@
 #include <syscall.h>
 
 // LAB5 function1 (2411560): user syscall ABI
+// a0 在 ecall 前携带调用号，正常返回后携带结果。a1–a5 传入最多五个参数。
 static inline int
 syscall(uintptr_t num, uintptr_t arg1, uintptr_t arg2, uintptr_t arg3,
         uintptr_t arg4, uintptr_t arg5) {
