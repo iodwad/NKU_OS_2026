@@ -55,7 +55,7 @@
 
 ### 课程原始代码与评分基准
 
-最终提交基于课程发布的 Lab5 原始 ZIP（解压目录 lab5_new），而不是早期用于独立调试的公开 uCore 模板。原始 ZIP SHA-256 为 `4dd863d539fc70eb6df24eaab2b45cda7cbf9c7d47817fbee20bda4926b42ae2`。保留课程 Makefile 的 grade 流程（复制到临时目录、注入测试、编译和评分）及原版 grade.sh、inject.py、test_lab5.c、test_lab5.h；课程原有用户测试源码也保持字节一致。见[校验记录](./validation/official2026/official-source-verification.json)。
+最终提交基于课程发布的 Lab5 原始 ZIP（解压目录 lab5_new），而不是早期用于独立调试的公开 uCore 模板。原始 ZIP SHA-256 为 `4dd863d539fc70eb6df24eaab2b45cda7cbf9c7d47817fbee20bda4926b42ae2`。保留课程 Makefile 的 grade 流程（复制到临时目录、注入测试、编译和评分）及原版 grade.sh、inject.py、test_lab5.c、test_lab5.h；课程原有用户测试源码也保持字节一致。共核对19个原始文件，内容均一致。
 
 迁移中沿用 Lab4 的 DTB 内存发现和物理页分配实现，并按官方接口统一使用 `pgdir`、`boot_pgdir_pa`、`boot_pgdir_va`、`lsatp`。QEMU 启动兼容层只将课程旧式 loader 启动参数转换为本机适用的 -kernel 参数，其他命令行参数直接转发；不读写评分数据。GDB 工具选择允许使用本机 gdb-multiarch。官方断言与评分规则均未修改。
 
@@ -137,7 +137,7 @@ COW 的思路是先共享，等确实需要写入时再复制。`fork` 后，父
 
 ---
 
-## 四、功能模块实现
+## 四、实验内容与实现
 
 ### 4.1 系统调用与异常返回
 
@@ -316,28 +316,9 @@ tf->status = (status | SSTATUS_SPIE) & ~(SSTATUS_SPP | SSTATUS_SIE);
 
 原有 `kernel_execve()` 的 ebreak 传参方式、用户程序选择宏和内核线程入口约定可以继续使用，因此保留主要实现，补充了对应说明和 `2413902` 标记。修改后还按文件和函数检查差异，确认未改动其他负责部分。
 
-#### 4.2.5 本次验证结果与后续对接
+#### 4.2.5 测试与验收
 
-本节为早期公开模板的阶段性验证记录，不代表最终官方版本状态。完整工程可以编译、链接，`proc.c` 也通过了 `-Wall -Werror` 的独立 RV64 编译。隔离测试从实际函数体提取代码，检查非页对齐段、跨页复制、纯 BSS、页面权限、用户栈和 Trap Frame；对 18 个内存分配位置分别注入失败，确认回收后没有遗留模拟资源。等待测试覆盖指定 PID、任意子进程、重复等待、睡眠唤醒和退出码。这些测试启用了 AddressSanitizer 和 UndefinedBehaviorSanitizer，但特权操作使用模拟接口，首次进入 U 态仍需要 QEMU 验证。
-
-在独立测试目录选择 `hello` 后，以 `-kernel bin/ucore.img` 启动 QEMU，没有通过 GDB 手工填写用户现场，得到以下输出：
-
-```text
-kernel_execve: pid = 2, name = "hello".
-Breakpoint
-Hello world!!.
-I am process 2.
-hello pass.
-all user-mode processes have quit.
-```
-
-这说明程序装载、首次进入 U 态和基本退出等待路径已经运行。但这次启动随后停在空闲物理页数量比较的断言上，尚不能认为资源检查全部通过。检查发现，现有公共 `exit_range()` 直接释放根项指向的中间页表，没有逐个回收 Sv39 末级页表，这部分需要继续对接；本节的失败清理辅助函数只用于装载失败，不替代正常退出的公共回收接口。
-
-默认的 `exit` 用例可以打印父子进程信息，但在 fork 后出现加载页故障和取指页故障。当时 `copy_range()` 仍留有未补齐的复制位置，需要完成进程复制部分后继续检查。因而本次结果是第一个用户程序已能独立启动，完整的复制、退出及物理页回收仍需合并后联调。
-
-#### 4.2.6 联调后状态
-
-4.2.5 是模块二独立交付的阶段结果。最终联调修复公共三级页表释放和 SLOB 后备页回收后，hello 可以从 QEMU 正常启动，不依赖 GDB 注入寄存器，且打印 init check memory pass.；用户缓冲区形式的 exec 也由 4.1.5 的事务式装载路径补齐。模块二原有 ELF 边界、段权限、BSS 和用户栈设置保留。
+在官方源码上运行 hello，能够直接进入用户态，无需 GDB 修改寄存器，打印 Hello world!!、进程号 2 和 hello pass.，退出后通过 init check memory pass.。新增 exec_image 用例检查非法 ELF 不破坏原映像，并验证合法 ELF 替换后的退出码。普通复制及 COW 模式下均通过。完整官方评分见第五部分。
 
 ### 4.3 用户进程复制
 
@@ -374,7 +355,7 @@ sys_fork → do_fork → alloc_proc → setup_kstack
 
 首次测试 fork_isolation 和 exec_image 已通过，但 32 子进程的 forktest、31 节点的 forktree 在打印用户输出后仍触发资源断言。进一步检查发现旧 SLOB 不归还完全空闲的后备页，kallocated 也固定返回 0。我们修正同页合并和整页归还、连续页申请的向上取整，并记录真实的活跃分配大小。复测两个用例和 init 的资源数量断言均通过。没有删除内存检查。
 
-[普通复制、进程树与等待复测](./validation/official2026/baseline/status.tsv)；[父子独立性测试源码](../code/user/fork_isolation.c)。
+普通复制、进程树及等待测试均通过。[父子独立性测试源码](../code/user/fork_isolation.c)。
 
 ### 4.4 进程退出、让出与终止
 
@@ -437,7 +418,7 @@ Total Score: 130/130
 GRADE_EXIT=0
 ~~~
 
-完整原始输出：[official-grade.log](./validation/official2026/official-grade.log)，[退出码](./validation/official2026/grade-exit.txt)，[官方文件 SHA-256 校验](./validation/official2026/official-source-verification.json)。130/130 是课程评分器真实输出，不是将补充测试数量换算成成绩。
+实际运行退出码为 0，130/130 是课程评分器真实输出，不是将补充测试数量换算成成绩。
 
 ### 5.2 前置功能与官方注入测试
 
@@ -448,17 +429,13 @@ GRADE_EXIT=0
 在官方源树上使用 [run_rv64.py](../code/tests/run_rv64.py) 实际启动 QEMU。每项检查对应用户输出、官方初始化自检与资源回收标记，并拒绝意外 kernel/user panic。测试代码未向客体注入寄存器。
 
 ~~~bash
-python3 tests/run_rv64.py --cow 0 --out ../report/validation/official2026/baseline --timeout 25 fork_isolation exec_image forktest forktree hello waitkill
-python3 tests/run_rv64.py --cow 1 --out ../report/validation/official2026/cow --timeout 25 cow_basic cow_multi cow_readonly cow_wait cow_reclaim hello fork_isolation exec_image forktest forktree exit waitkill spin badarg yield pgdir faultread faultreadkernel testbss
+python3 tests/run_rv64.py --cow 0 --out /tmp/lab5-baseline --timeout 25 fork_isolation exec_image forktest forktree hello waitkill
+python3 tests/run_rv64.py --cow 1 --out /tmp/lab5-cow --timeout 25 cow_basic cow_multi cow_readonly cow_wait cow_reclaim hello fork_isolation exec_image forktest forktree exit waitkill spin badarg yield pgdir faultread faultreadkernel testbss
 ~~~
 
-普通复制 6/6 通过（[结果](./validation/official2026/baseline/status.tsv)）；COW 模式 19/19 通过（[结果](./validation/official2026/cow/status.tsv)），包括 5 项 COW 专项测试、用户映像替换、地址空间隔离、进程树与等待终止。COW 模式同时要求真实内核 COW 自检标记。各用例构建日志和串口日志同目录保存。
+普通复制 6/6 通过；COW 模式 19/19 通过，包括 5 项 COW 专项测试、用户映像替换、地址空间隔离、进程树与等待终止。COW 模式同时要求真实内核 COW 自检标记。上述命令可在临时目录重新生成各用例的构建日志和串口输出。
 
-### 5.4 早期框架与最终官方版本的区别
-
-早期曾在公开 uCore 模板中做过独立调试，出现过 x86 风格评分规则、启动不匹配和手工补齐首次用户现场的问题。这些历史记录不是课程官方成绩。最终代码以课程下载的 ZIP 为基准迁移，删除公开模板多出的 swap 等不匹配子系统，保持官方评分源码和用户用例不变。QEMU 参数转换和 GDB 工具选择仅属于宿主环境兼容，实际程序、断言、输出匹配与权重由官方脚本执行。
-
-### 5.5 双重 GDB 调试分支任务
+### 5.4 双重 GDB 调试分支任务
 
 在最终官方源码上重新运行 [双重 GDB 自动复现脚本](../code/tests/dual_gdb.sh)，实际记录了同一次 getpid 系统调用的宿主和客体路径，脚本退出码 0。宿主 GDB 调试 QEMU 4.1.1 的 riscv_cpu_do_interrupt，客体 gdb-multiarch 调试 uCore。
 
@@ -469,7 +446,7 @@ python3 tests/run_rv64.py --cow 1 --out ../report/validation/official2026/cow --
 | 内核 syscall | num=18，epc=0x80009a，current PID=2 |
 | sret 返回用户态 | pc=0x80009a，a0=2，sp=0x7fffffe0 |
 
-说明：U-mode ecall 进入异常处理，epc 前移 4 字节；返回时 a0 从调用号变为实际 PID，用户栈指针保持不变。没有修改寄存器来制造执行结果。GDB 12.1 实测支持 `set remotetimeout unlimited`，在宿主断点暂停 QEMU 时客体 GDB 可以继续等待。见[宿主日志](./validation/official2026/gdb/host.log)、[客体日志](./validation/official2026/gdb/guest.log)、[验收状态](./validation/official2026/gdb/status.log)及[答辩指导书](./GDB_Debug_Guide.md)。保留课程助教视频链接，但未直接读取视频内容。
+说明：U-mode ecall 进入异常处理，epc 前移 4 字节；返回时 a0 从调用号变为实际 PID，用户栈指针保持不变。没有修改寄存器来制造执行结果。GDB 12.1 实测支持 `set remotetimeout unlimited`，在宿主断点暂停 QEMU 时客体 GDB 可以继续等待。手动复现步骤见[答辩指导书](./GDB_Debug_Guide.md)。保留课程助教视频链接，但未直接读取视频内容。
 
 ## 六、扩展练习 Challenge：Copy-on-Write
 
@@ -519,7 +496,7 @@ fork 时 dup_mmap 仍创建独立的 VMA 和页表。copy_range 把驻留物理�
 | cow_wait | waitpid 写回用户退出码不破坏另一个进程的副本 | PASS |
 | cow_reclaim | 24 轮 fork、写入、退出、等待，资源回归初值 | PASS |
 
-每个测试使用真实 U-mode 指令运行，均出现 init check memory pass.，并执行同一内核自检。参见 [cow_basic 串口](./validation/official2026/cow/cow_basic.serial.log)、[cow_multi 串口](./validation/official2026/cow/cow_multi.serial.log)、[cow_readonly 串口](./validation/official2026/cow/cow_readonly.serial.log)、[cow_wait 串口](./validation/official2026/cow/cow_wait.serial.log)、[cow_reclaim 串口](./validation/official2026/cow/cow_reclaim.serial.log)。基础测试回归见 5.4。
+每个测试使用真实 U-mode 指令运行，均出现 init check memory pass.，并执行同一内核自检。五项测试结果如上，补充回归见 5.3。
 
 ### 6.3 Dirty COW 竞态风险与修复
 

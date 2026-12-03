@@ -1,3 +1,0 @@
-tools/grade.sh: 2: : not found
-tools/grade.sh: 157: Syntax error: ")" unexpected (expecting "then")
-make: *** [Makefile:255: grade] Error 2

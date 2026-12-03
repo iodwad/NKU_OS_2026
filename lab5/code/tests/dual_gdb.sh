@@ -2,7 +2,7 @@
 # Actual dual GDB: native x86-64 GDB debugs QEMU; guest GDB debugs RV64 uCore.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-out=../report/validation/gdb
+out=/tmp/lab5-gdb
 if [ "$#" -gt 0 ]; then out="$1"; fi
 out="$(realpath -m "$out")"
 mkdir -p "$out"
