@@ -57,3 +57,8 @@ sys_pgdir(void) {
     return syscall(SYS_pgdir, 0, 0, 0, 0, 0);
 }
 
+
+int
+sys_exec(const char *name, size_t len, const unsigned char *binary, size_t size) {
+    return syscall(SYS_exec, (uintptr_t)name, len, (uintptr_t)binary, size, 0);
+}

@@ -12,6 +12,7 @@
 #include <sync.h>
 #include <vmm.h>
 #include <riscv.h>
+#include <proc.h>
 
 // virtual address of physical page array
 struct Page *pages;
@@ -63,7 +64,7 @@ struct Page *alloc_pages(size_t n) {
 
         extern struct mm_struct *check_mm_struct;
         // cprintf("page %x, call swap_out in alloc_pages %d\n",page, n);
-        swap_out(check_mm_struct, n, 0);
+        if (check_mm_struct == NULL || swap_out(check_mm_struct, n, 0) <= 0) break;
     }
     // cprintf("n %d,get page %x, No %d in alloc_pages\n",n,page,(page-pages));
     return page;
@@ -336,16 +337,37 @@ void unmap_range(pde_t *pgdir, uintptr_t start, uintptr_t end) {
 void exit_range(pde_t *pgdir, uintptr_t start, uintptr_t end) {
     assert(start % PGSIZE == 0 && end % PGSIZE == 0);
     assert(USER_ACCESS(start, end));
-
-    start = ROUNDDOWN(start, PTSIZE);
-    do {
-        int pde_idx = PDX1(start);
-        if (pgdir[pde_idx] & PTE_V) {
-            free_page(pde2page(pgdir[pde_idx]));
-            pgdir[pde_idx] = 0;
+    // LAB5: release empty Sv39 leaf tables, then their empty parents.
+    uintptr_t span = (uintptr_t)PTSIZE * NPTEENTRY;
+    for (uintptr_t va = ROUNDDOWN(start, span); va < end; va += span) {
+        pde_t *root = &pgdir[PDX1(va)];
+        if (!(*root & PTE_V)) continue;
+        // Never release a shared kernel table or a huge-page leaf.
+        if (*root == boot_pgdir[PDX1(va)] || (*root & (PTE_R|PTE_W|PTE_X))) continue;
+        pde_t *mid = KADDR(PDE_ADDR(*root));
+        bool empty = 1;
+        for (size_t i = 0; i < NPTEENTRY; ++i) {
+            if (mid[i] == 0) continue;
+            if (!(mid[i] & PTE_V) || (mid[i] & (PTE_R|PTE_W|PTE_X))) {
+                empty = 0; continue;
+            }
+            pte_t *leaf = KADDR(PDE_ADDR(mid[i]));
+            bool leaf_empty = 1;
+            for (size_t j = 0; j < NPTEENTRY; ++j)
+                if (leaf[j] != 0) { leaf_empty = 0; break; }
+            if (leaf_empty) {
+                struct Page *page = pde2page(mid[i]);
+                mid[i] = 0;
+                free_page(page);
+            } else empty = 0;
         }
-        start += PTSIZE;
-    } while (start != 0 && start < end);
+        if (empty) {
+            struct Page *page = pde2page(*root);
+            *root = 0;
+            free_page(page);
+        }
+    }
+    asm volatile("sfence.vma" ::: "memory");
 }
 /* copy_range - copy content of memory (start, end) of one process A to another
  * process B
@@ -360,50 +382,23 @@ int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end,
                bool share) {
     assert(start % PGSIZE == 0 && end % PGSIZE == 0);
     assert(USER_ACCESS(start, end));
-    // copy content by page unit.
-    do {
-        // call get_pte to find process A's pte according to the addr start
-        pte_t *ptep = get_pte(from, start, 0), *nptep;
-        if (ptep == NULL) {
-            start = ROUNDDOWN(start + PTSIZE, PTSIZE);
-            continue;
+    for (; start < end; start += PGSIZE) {
+        pte_t *src = get_pte(from, start, 0);
+        if (src == NULL || *src == 0) continue;
+        // LAB5: ordinary fork copies resident user leaf pages.
+        // Swap slots in the teaching swap backend cannot be duplicated safely.
+        if (!(*src & PTE_V)) return -E_UNIMP;
+        if (!(*src & PTE_U) || !(*src & (PTE_R | PTE_X))) return -E_INVAL;
+        uint32_t perm = *src & PTE_USER;
+        struct Page *page = pte2page(*src), *npage = alloc_page();
+        if (npage == NULL) return -E_NO_MEM;
+        memcpy(page2kva(npage), page2kva(page), PGSIZE);
+        int ret = page_insert(to, npage, start, perm);
+        if (ret != 0) {
+            free_page(npage);
+            return ret;
         }
-        // call get_pte to find process B's pte according to the addr start. If
-        // pte is NULL, just alloc a PT
-        if (*ptep & PTE_V) {
-            if ((nptep = get_pte(to, start, 1)) == NULL) {
-                return -E_NO_MEM;
-            }
-            uint32_t perm = (*ptep & PTE_USER);
-            // get page from ptep
-            struct Page *page = pte2page(*ptep);
-            // alloc a page for process B
-            struct Page *npage = alloc_page();
-            assert(page != NULL);
-            assert(npage != NULL);
-            int ret = 0;
-            /* LAB5:EXERCISE3 YOUR CODE
-             * replicate content of page to npage, build the map of phy addr of
-             * nage with the linear addr start
-             *
-             * Some Useful MACROs and DEFINEs, you can use them in below
-             * implementation.
-             * MACROs or Functions:
-             *    page2kva(struct Page *page): return the kernel vritual addr of
-             * memory which page managed (SEE pmm.h)
-             *    page_insert: build the map of phy addr of an Page with the
-             * linear addr la
-             *    memcpy: typical memory copy function
-             *
-             * (1) find src_kvaddr: the kernel virtual address of page
-             * (2) find dst_kvaddr: the kernel virtual address of npage
-             * (3) memory copy from src_kvaddr to dst_kvaddr, size is PGSIZE
-             * (4) build the map of phy addr of npage with the linear addr start
-             */
-            assert(ret == 0);
-        }
-        start += PGSIZE;
-    } while (start != 0 && start < end);
+    }
     return 0;
 }
 
@@ -617,3 +612,23 @@ static int get_pgtable_items(size_t left, size_t right, size_t start,
     return 0;
 }
 
+
+// LAB5: print real Sv39 user leaf mappings (never disclose kernel mappings).
+void print_pgdir(void) {
+    if (current == NULL || current->mm == NULL) return;
+    struct mm_struct *mm = current->mm;
+    cprintf("Sv39 user page table (pid %d):\n", current->pid);
+    list_entry_t *head = &mm->mmap_list;
+    for (list_entry_t *le = list_next(head); le != head; le = list_next(le)) {
+        struct vma_struct *vma = le2vma(le, list_link);
+        for (uintptr_t va = vma->vm_start; va < vma->vm_end; va += PGSIZE) {
+            pte_t *pte = get_pte(mm->pgdir, va, 0);
+            if (pte == NULL || !(*pte & PTE_V) || !(*pte & PTE_U)) continue;
+            cprintf("  VA %016lx %c%c%c%c\n", va,
+                    (*pte & PTE_U) ? 'u' : '-',
+                    (*pte & PTE_R) ? 'r' : '-',
+                    (*pte & PTE_W) ? 'w' : '-',
+                    (*pte & PTE_X) ? 'x' : '-');
+        }
+    }
+}

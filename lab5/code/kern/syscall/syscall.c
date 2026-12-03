@@ -5,6 +5,7 @@
 #include <trap.h>
 #include <stdio.h>
 #include <vmm.h>
+#include <pmm.h>
 
 static int
 sys_exit(uint64_t arg[]) {
@@ -28,21 +29,8 @@ sys_wait(uint64_t arg[]) {
 
 static int
 sys_exec(uint64_t arg[]) {
-    const char *name = (const char *)arg[0];
-    size_t len = (size_t)arg[1];
-    unsigned char *binary = (unsigned char *)arg[2];
-    size_t size = (size_t)arg[3];
-    struct mm_struct *mm = current->mm;
-
-    if (mm == NULL && trap_in_kernel(current->tf)) {
-        return do_execve(name, len, binary, size);
-    }
-    if (mm == NULL || !user_mem_check(mm, (uintptr_t)name, len, 0) ||
-        !user_mem_check(mm, (uintptr_t)binary, size, 0)) {
-        return -E_INVAL;
-    }
-    // do_execve releases the old address space before reading the ELF image.
-    return -E_UNIMP;
+    return do_execve((const char *)arg[0], (size_t)arg[1],
+                     (unsigned char *)arg[2], (size_t)arg[3]);
 }
 
 static int
@@ -70,7 +58,9 @@ sys_putc(uint64_t arg[]) {
 
 static int
 sys_pgdir(uint64_t arg[]) {
-    return -E_UNIMP;
+    if (current == NULL || current->mm == NULL) return -E_INVAL;
+    print_pgdir();
+    return 0;
 }
 
 static int (*syscalls[])(uint64_t arg[]) = {

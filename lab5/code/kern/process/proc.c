@@ -135,7 +135,9 @@ alloc_proc(void) {
 char *
 set_proc_name(struct proc_struct *proc, const char *name) {
     memset(proc->name, 0, sizeof(proc->name));
-    return memcpy(proc->name, name, PROC_NAME_LEN);
+    size_t n = 0;
+    while (n < PROC_NAME_LEN && name[n] != 0) ++n;
+    return memcpy(proc->name, name, n);
 }
 
 // get_proc_name - get the name of proc
@@ -220,6 +222,7 @@ proc_run(struct proc_struct *proc) {
         {
             current = proc;
             lcr3(next->cr3);
+            asm volatile("sfence.vma" ::: "memory");
             switch_to(&(prev->context), &(next->context));
         }
         local_intr_restore(intr_flag);
@@ -332,7 +335,7 @@ copy_mm(uint32_t clone_flags, struct proc_struct *proc) {
     if ((mm = mm_create()) == NULL) {
         goto bad_mm;
     }
-    if (setup_pgdir(mm) != 0) {
+    if ((ret = setup_pgdir(mm)) != 0) {
         goto bad_pgdir_cleanup_mm;
     }
     lock_mm(oldmm);
@@ -368,7 +371,7 @@ copy_thread(struct proc_struct *proc, uintptr_t esp, struct trapframe *tf) {
 
     // Set a0 to 0 so a child process knows it's just forked
     proc->tf->gpr.a0 = 0;
-    proc->tf->gpr.sp = (esp == 0) ? (uintptr_t)proc->tf - 4 : esp;
+    proc->tf->gpr.sp = (esp == 0) ? (uintptr_t)proc->tf : esp;
 
     proc->context.ra = (uintptr_t)forkret;
     proc->context.sp = (uintptr_t)(proc->tf);
@@ -430,7 +433,7 @@ do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf) {
     if (setup_kstack(proc) != 0) {
         goto bad_fork_cleanup_proc;
     }
-    if (copy_mm(clone_flags, proc) != 0) {
+    if ((ret = copy_mm(clone_flags, proc)) != 0) {
         goto bad_fork_cleanup_kstack;
     }
     copy_thread(proc, stack, tf);
@@ -469,21 +472,23 @@ do_exit(int error_code) {
     if (current == initproc) {
         panic("initproc exit.\n");
     }
+    bool intr_flag;
+    struct proc_struct *proc;
+    local_intr_save(intr_flag);
     struct mm_struct *mm = current->mm;
     if (mm != NULL) {
         lcr3(boot_cr3);
+        asm volatile("sfence.vma" ::: "memory");
+        current->cr3 = boot_cr3;
+        current->mm = NULL;
         if (mm_count_dec(mm) == 0) {
             exit_mmap(mm);
             put_pgdir(mm);
             mm_destroy(mm);
         }
-        current->mm = NULL;
     }
-    current->state = PROC_ZOMBIE;
     current->exit_code = error_code;
-    bool intr_flag;
-    struct proc_struct *proc;
-    local_intr_save(intr_flag);
+    current->state = PROC_ZOMBIE;
     {
         proc = current->parent;
         if (proc->wait_state == WT_CHILD) {
@@ -506,8 +511,8 @@ do_exit(int error_code) {
             }
         }
     }
-    local_intr_restore(intr_flag);
     schedule();
+    local_intr_restore(intr_flag);
     panic("do_exit will not return!! %d.\n", current->pid);
 }
 
@@ -550,9 +555,6 @@ load_icode_cleanup(struct mm_struct *mm) {
 //LAB5 module2 2413902
 static int
 load_icode(unsigned char *binary, size_t size) {
-    if (current->mm != NULL) {
-        panic("load_icode: current->mm must be empty.\n");
-    }
 
     // 先检查整个 ELF，再分配内存；用 memcpy 读取头部，避免未对齐访问。
     if (binary == NULL || size < sizeof(struct elfhdr)) {
@@ -709,43 +711,41 @@ bad_cleanup_mmap:
 //LAB5 module2 2413902
 int
 do_execve(const char *name, size_t len, unsigned char *binary, size_t size) {
-    struct mm_struct *mm = current->mm;
-    // 当前模块使用内核镜像中的 ELF；拒绝销毁旧 mm 后会失效的用户 ELF 指针。
+    struct mm_struct *old = current->mm;
     if (name == NULL || binary == NULL || len == 0 || size == 0 ||
         len > (uintptr_t)-1 - (uintptr_t)name ||
         size > (uintptr_t)-1 - (uintptr_t)binary ||
-        !user_mem_check(mm, (uintptr_t)name, len, 0) ||
-        !KERN_ACCESS((uintptr_t)binary, (uintptr_t)binary + size)) {
-        return -E_INVAL;
-    }
-    if (len > PROC_NAME_LEN) {
-        len = PROC_NAME_LEN;
-    }
-    char local_name[PROC_NAME_LEN + 1];
+        !user_mem_check(old, (uintptr_t)name, len, 0)) return -E_INVAL;
+    char local_name[PROC_NAME_LEN+1];
     memset(local_name, 0, sizeof(local_name));
-    if (!copy_from_user(mm, local_name, name, len, 0)) {
+    if (len > PROC_NAME_LEN) len = PROC_NAME_LEN;
+    if (!copy_from_user(old, local_name, name, len, 0)) return -E_INVAL;
+    // Stage user ELF in kernel-owned pages before replacing its address space.
+    struct Page *staging = NULL;
+    size_t npages = 0;
+    if (old != NULL) {
+        if (!user_mem_check(old, (uintptr_t)binary, size, 0)) return -E_INVAL;
+        npages = (size - 1) / PGSIZE + 1;
+        if (npages > nr_free_pages()) return -E_NO_MEM;
+        staging = alloc_pages(npages);
+        if (staging == NULL) return -E_NO_MEM;
+        unsigned char *buf = page2kva(staging);
+        if (!copy_from_user(old, buf, binary, size, 0)) {
+            free_pages(staging, npages);
+            return -E_INVAL;
+        }
+        binary = buf;
+    } else if (!KERN_ACCESS((uintptr_t)binary, (uintptr_t)binary+size)) {
         return -E_INVAL;
     }
-
-    // 先转用启动页表，再放弃旧地址空间，不能继续使用已回收的页表。
-    bool intr_flag;
-    local_intr_save(intr_flag);
-    current->mm = NULL;
-    current->cr3 = boot_cr3;
-    lcr3(boot_cr3);
-    asm volatile("sfence.vma" ::: "memory");
-    local_intr_restore(intr_flag);
-    if (mm != NULL && mm_count_dec(mm) == 0) {
-        exit_mmap(mm);
-        put_pgdir(mm);
-        mm_destroy(mm);
-    }
-
+    // load_icode commits the new mm and trapframe only after full success.
     int ret = load_icode(binary, size);
-    if (ret != 0) {
-        // 旧映像已被放弃，加载失败只能退出，不能返回旧用户现场。
-        do_exit(ret);
-        panic("already exit: %e.\n", ret);
+    if (staging != NULL) free_pages(staging, npages);
+    if (ret != 0) return ret;
+    if (old != NULL && mm_count_dec(old) == 0) {
+        exit_mmap(old);
+        put_pgdir(old);
+        mm_destroy(old);
     }
     set_proc_name(current, local_name);
     return 0;
@@ -827,18 +827,22 @@ do_wait(int pid, int *code_store) {
 // do_kill - kill process with pid by set this process's flags with PF_EXITING
 int
 do_kill(int pid) {
-    struct proc_struct *proc;
-    if ((proc = find_proc(pid)) != NULL) {
-        if (!(proc->flags & PF_EXITING)) {
+    bool intr_flag;
+    local_intr_save(intr_flag);
+    struct proc_struct *proc = find_proc(pid);
+    int ret = -E_INVAL;
+    if (proc != NULL && proc != idleproc && proc != initproc &&
+        proc->state != PROC_ZOMBIE) {
+        if (proc->flags & PF_EXITING) ret = -E_KILLED;
+        else {
             proc->flags |= PF_EXITING;
-            if (proc->wait_state & WT_INTERRUPTED) {
+            if (proc->state == PROC_SLEEPING && (proc->wait_state & WT_INTERRUPTED))
                 wakeup_proc(proc);
-            }
-            return 0;
+            ret = 0;
         }
-        return -E_KILLED;
     }
-    return -E_INVAL;
+    local_intr_restore(intr_flag);
+    return ret;
 }
 
 // kernel_execve - do SYS_exec syscall to exec a user program called by user_main kernel_thread
@@ -927,7 +931,15 @@ init_main(void *arg) {
     assert(nr_free_pages_store == nr_free_pages());
     assert(kernel_allocated_store == kallocated());
     cprintf("init check memory pass.\n");
-    return 0;
+    // All user processes are reaped. Keep the protected init thread alive.
+    for (;;) {
+        bool intr_flag;
+        local_intr_save(intr_flag);
+        current->state = PROC_SLEEPING;
+        current->wait_state = WT_CHILD;
+        schedule();
+        local_intr_restore(intr_flag);
+    }
 }
 
 // proc_init - set up the first kernel thread idleproc "idle" by itself and 

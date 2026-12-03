@@ -178,79 +178,32 @@ void interrupt_handler(struct trapframe *tf) {
 void exception_handler(struct trapframe *tf) {
     int ret;
     switch (tf->cause) {
-        case CAUSE_MISALIGNED_FETCH:
-            cprintf("Instruction address misaligned\n");
-            break;
-        case CAUSE_FETCH_ACCESS:
-            cprintf("Instruction access fault\n");
-            break;
-        case CAUSE_ILLEGAL_INSTRUCTION:
-            cprintf("Illegal instruction\n");
-            break;
-        case CAUSE_BREAKPOINT:
-            cprintf("Breakpoint\n");
-            if(tf->gpr.a7 == 10){
-                tf->epc += 4;
-                syscall(); 
-            }
-            break;
-        case CAUSE_MISALIGNED_LOAD:
-            cprintf("Load address misaligned\n");
-            break;
-        case CAUSE_LOAD_ACCESS:
-            cprintf("Load access fault\n");
-            if ((ret = pgfault_handler(tf)) != 0) {
-                print_trapframe(tf);
-                panic("handle pgfault failed. %e\n", ret);
-            }
-            break;
-        case CAUSE_MISALIGNED_STORE:
-            panic("AMO address misaligned\n");
-            break;
-        case CAUSE_STORE_ACCESS:
-            cprintf("Store/AMO access fault\n");
-            if ((ret = pgfault_handler(tf)) != 0) {
-                print_trapframe(tf);
-                panic("handle pgfault failed. %e\n", ret);
-            }
-            break;
         case CAUSE_USER_ECALL:
-            //cprintf("Environment call from U-mode\n");
             tf->epc += 4;
             syscall();
-            break;
-        case CAUSE_SUPERVISOR_ECALL:
-            cprintf("Environment call from S-mode\n");
-            tf->epc += 4;
-            syscall();
-            break;
-        case CAUSE_HYPERVISOR_ECALL:
-            cprintf("Environment call from H-mode\n");
-            break;
-        case CAUSE_MACHINE_ECALL:
-            cprintf("Environment call from M-mode\n");
+            return;
+        case CAUSE_BREAKPOINT:
+            if (trap_in_kernel(tf) && tf->gpr.a7 == 10) {
+                cprintf("Breakpoint\n");
+                tf->epc += 4;
+                syscall();
+                return;
+            }
             break;
         case CAUSE_FETCH_PAGE_FAULT:
-            cprintf("Instruction page fault\n");
-            break;
         case CAUSE_LOAD_PAGE_FAULT:
-            cprintf("Load page fault\n");
-            if ((ret = pgfault_handler(tf)) != 0) {
-                print_trapframe(tf);
-                panic("handle pgfault failed. %e\n", ret);
-            }
-            break;
         case CAUSE_STORE_PAGE_FAULT:
-            cprintf("Store/AMO page fault\n");
-            if ((ret = pgfault_handler(tf)) != 0) {
-                print_trapframe(tf);
-                panic("handle pgfault failed. %e\n", ret);
-            }
+            if ((ret = pgfault_handler(tf)) == 0) return;
             break;
         default:
-            print_trapframe(tf);
             break;
     }
+    print_trapframe(tf);
+    if (!trap_in_kernel(tf) && current != NULL && current->mm != NULL) {
+        cprintf("killed by kernel.\n");
+        do_exit(-E_KILLED);
+    }
+    panic("unhandled kernel exception: cause=%lx epc=%lx\n", tf->cause, tf->epc);
 }
 
 static inline void trap_dispatch(struct trapframe* tf) {

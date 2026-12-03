@@ -202,9 +202,8 @@ dup_mmap(struct mm_struct *to, struct mm_struct *from) {
         insert_vma_struct(to, nvma);
 
         bool share = 0;
-        if (copy_range(to->pgdir, from->pgdir, vma->vm_start, vma->vm_end, share) != 0) {
-            return -E_NO_MEM;
-        }
+        int ret = copy_range(to->pgdir, from->pgdir, vma->vm_start, vma->vm_end, share);
+        if (ret != 0) return ret;
     }
     return 0;
 }
@@ -218,27 +217,48 @@ exit_mmap(struct mm_struct *mm) {
         struct vma_struct *vma = le2vma(le, list_link);
         unmap_range(pgdir, vma->vm_start, vma->vm_end);
     }
-    while ((le = list_next(le)) != list) {
-        struct vma_struct *vma = le2vma(le, list_link);
-        exit_range(pgdir, vma->vm_start, vma->vm_end);
-    }
+    // All data mappings have been removed. Also recover empty page-table
+    // branches created before a failed page_insert.
+    exit_range(pgdir, USERBASE, USERTOP);
 }
 
 bool
 copy_from_user(struct mm_struct *mm, void *dst, const void *src, size_t len, bool writable) {
-    if (!user_mem_check(mm, (uintptr_t)src, len, writable)) {
-        return 0;
+    if (!user_mem_check(mm, (uintptr_t)src, len, writable)) return 0;
+    if (mm == NULL) { memcpy(dst, src, len); return 1; }
+    uintptr_t va = (uintptr_t)src;
+    while (len != 0) {
+        pte_t *pte = get_pte(mm->pgdir, va, 0);
+        if (pte == NULL || !(*pte & PTE_V)) {
+            if (do_pgfault(mm, CAUSE_LOAD_PAGE_FAULT, va) != 0) return 0;
+            pte = get_pte(mm->pgdir, va, 0);
+        }
+        if (pte == NULL || (*pte & (PTE_V|PTE_U|PTE_R)) != (PTE_V|PTE_U|PTE_R)) return 0;
+        size_t n = PGSIZE - PGOFF(va);
+        if (n > len) n = len;
+        memcpy(dst, (char *)page2kva(pte2page(*pte)) + PGOFF(va), n);
+        va += n; dst = (char *)dst + n; len -= n;
     }
-    memcpy(dst, src, len);
     return 1;
 }
 
 bool
 copy_to_user(struct mm_struct *mm, void *dst, const void *src, size_t len) {
-    if (!user_mem_check(mm, (uintptr_t)dst, len, 1)) {
-        return 0;
+    if (!user_mem_check(mm, (uintptr_t)dst, len, 1)) return 0;
+    if (mm == NULL) { memcpy(dst, src, len); return 1; }
+    uintptr_t va = (uintptr_t)dst;
+    while (len != 0) {
+        pte_t *pte = get_pte(mm->pgdir, va, 0);
+        if (pte == NULL || (*pte & (PTE_V|PTE_W)) != (PTE_V|PTE_W)) {
+            if (do_pgfault(mm, CAUSE_STORE_PAGE_FAULT, va) != 0) return 0;
+            pte = get_pte(mm->pgdir, va, 0);
+        }
+        if (pte == NULL || (*pte & (PTE_V|PTE_U|PTE_W)) != (PTE_V|PTE_U|PTE_W)) return 0;
+        size_t n = PGSIZE - PGOFF(va);
+        if (n > len) n = len;
+        memcpy((char *)page2kva(pte2page(*pte)) + PGOFF(va), src, n);
+        va += n; src = (const char *)src + n; len -= n;
     }
-    memcpy(dst, src, len);
     return 1;
 }
 
@@ -393,86 +413,48 @@ volatile unsigned int pgfault_num=0;
  */
 int
 do_pgfault(struct mm_struct *mm, uint_t error_code, uintptr_t addr) {
-    int ret = -E_INVAL;
-    //try to find a vma which include addr
+    if (mm == NULL || mm->pgdir == NULL) return -E_INVAL;
     struct vma_struct *vma = find_vma(mm, addr);
-
     pgfault_num++;
-    //If the addr is in the range of a mm's vma?
-    if (vma == NULL || vma->vm_start > addr) {
-        cprintf("not valid addr %x, and  can not find it in vma\n", addr);
-        goto failed;
-    }
-
-    /* IF (write an existed addr ) OR
-     *    (write an non_existed addr && addr is writable) OR
-     *    (read  an non_existed addr && addr is readable)
-     * THEN
-     *    continue process
-     */
-    uint32_t perm = PTE_U;
-    if (vma->vm_flags & VM_WRITE) {
-        perm |= READ_WRITE;
-    }
+    if (vma == NULL || addr < vma->vm_start || addr >= vma->vm_end)
+        return -E_INVAL;
+    bool write = error_code == CAUSE_STORE_PAGE_FAULT;
+    bool exec = error_code == CAUSE_FETCH_PAGE_FAULT;
+    if (write ? !(vma->vm_flags & VM_WRITE) :
+        (exec ? !(vma->vm_flags & VM_EXEC) : !(vma->vm_flags & VM_READ)))
+        return -E_INVAL;
+    if ((vma->vm_flags & VM_STACK) && addr < vma->vm_start + PGSIZE)
+        return -E_INVAL;
+    uint32_t perm = PTE_U | PTE_V;
+    if (vma->vm_flags & VM_READ) perm |= PTE_R;
+    if (vma->vm_flags & VM_WRITE) perm |= PTE_R | PTE_W;
+    if (vma->vm_flags & VM_EXEC) perm |= PTE_X;
     addr = ROUNDDOWN(addr, PGSIZE);
-
-    ret = -E_NO_MEM;
-
-    pte_t *ptep=NULL;
-    /*LAB3 EXERCISE 1: YOUR CODE
-    * Maybe you want help comment, BELOW comments can help you finish the code
-    *
-    * Some Useful MACROs and DEFINEs, you can use them in below implementation.
-    * MACROs or Functions:
-    *   get_pte : get an pte and return the kernel virtual address of this pte for la
-    *             if the PT contians this pte didn't exist, alloc a page for PT (notice the 3th parameter '1')
-    *   pgdir_alloc_page : call alloc_page & page_insert functions to allocate a page size memory & setup
-    *             an addr map pa<--->la with linear address la and the PDT pgdir
-    * DEFINES:
-    *   VM_WRITE  : If vma->vm_flags & VM_WRITE == 1/0, then the vma is writable/non writable
-    *   PTE_W           0x002                   // page table/directory entry flags bit : Writeable
-    *   PTE_U           0x004                   // page table/directory entry flags bit : User can access
-    * VARIABLES:
-    *   mm->pgdir : the PDT of these vma
-    *
-    */
-    // try to find a pte, if pte's PT(Page Table) isn't existed, then create a PT.
-    // (notice the 3th parameter '1')
-    if ((ptep = get_pte(mm->pgdir, addr, 1)) == NULL) {
-        cprintf("get_pte in do_pgfault failed\n");
-        goto failed;
+    pte_t *ptep = get_pte(mm->pgdir, addr, 1);
+    if (ptep == NULL) return -E_NO_MEM;
+    if (*ptep == 0) {
+        struct Page *page = pgdir_alloc_page(mm->pgdir, addr, perm);
+        if (page == NULL) return -E_NO_MEM;
+        memset(page2kva(page), 0, PGSIZE);
+        return 0;
     }
-    
-    if (*ptep == 0) { // if the phy addr isn't exist, then alloc a page & map the phy addr with logical addr
-        if (pgdir_alloc_page(mm->pgdir, addr, perm) == NULL) {
-            cprintf("pgdir_alloc_page in do_pgfault failed\n");
-            goto failed;
-        }
-    }
-    else { // if this pte is a swap entry, then load data from disk to a page with phy addr
-           // and call page_insert to map the phy addr with logical addr
-        if(swap_init_ok) {
-            struct Page *page=NULL;
-            if ((ret = swap_in(mm, addr, &page)) != 0) {
-                cprintf("swap_in in do_pgfault failed\n");
-                goto failed;
-            }    
-            page_insert(mm->pgdir, page, addr, perm);
-            swap_map_swappable(mm, addr, page, 1);
-            page->pra_vaddr = addr;
-        }
-        else {
-            cprintf("no swap_init_ok but ptep is %x, failed\n",*ptep);
-            goto failed;
-        }
-   }
-   ret = 0;
-failed:
-    return ret;
+    // A present page with an incompatible permission is not a swap entry.
+    if (*ptep & PTE_V) return -E_INVAL;
+    // The original FIFO backend is retained for its single-mm lab self-test.
+    if (!swap_init_ok || mm != check_mm_struct) return -E_UNIMP;
+    struct Page *page = NULL;
+    int ret = swap_in(mm, addr, &page);
+    if (ret != 0) return ret;
+    ret = page_insert(mm->pgdir, page, addr, perm);
+    if (ret != 0) { free_page(page); return ret; }
+    swap_map_swappable(mm, addr, page, 1);
+    page->pra_vaddr = addr;
+    return 0;
 }
 
 bool
 user_mem_check(struct mm_struct *mm, uintptr_t addr, size_t len, bool write) {
+    if (len == 0 || len > (uintptr_t)-1 - addr) return 0;
     if (mm != NULL) {
         if (!USER_ACCESS(addr, addr + len)) {
             return 0;

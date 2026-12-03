@@ -76,6 +76,8 @@ typedef struct bigblock bigblock_t;
 static slob_t arena = { .next = &arena, .units = 1 };
 static slob_t *slobfree = &arena;
 static bigblock_t *bigblocks;
+static size_t live_bytes;
+unsigned int ksize(const void *block);
 
 
 static void* __slob_get_free_pages(gfp_t gfp, int order)
@@ -90,14 +92,14 @@ static void* __slob_get_free_pages(gfp_t gfp, int order)
 
 static inline void __slob_free_pages(unsigned long kva, int order)
 {
-  free_pages(kva2page(kva), 1 << order);
+  free_pages(kva2page((void *)kva), 1 << order);
 }
 
 static void slob_free(void *b, int size);
 
 static void *slob_alloc(size_t size, gfp_t gfp, int align)
 {
-  assert( (size + SLOB_UNIT) < PAGE_SIZE );
+  assert(size > 0 && size <= PAGE_SIZE);
 
 	slob_t *prev, *cur, *aligned = 0;
 	int delta = 0, units = SLOB_UNITS(size);
@@ -167,21 +169,37 @@ static void slob_free(void *block, int size)
 		if (cur >= cur->next && (b > cur || b < cur->next))
 			break;
 
-	if (b + b->units == cur->next) {
+	if (cur->next != &arena && b + b->units == cur->next &&
+        ROUNDDOWN((uintptr_t)b, PAGE_SIZE) == ROUNDDOWN((uintptr_t)cur->next, PAGE_SIZE)) {
 		b->units += cur->next->units;
 		b->next = cur->next->next;
 	} else
 		b->next = cur->next;
 
-	if (cur + cur->units == b) {
+	if (cur != &arena && cur + cur->units == b &&
+        ROUNDDOWN((uintptr_t)cur, PAGE_SIZE) == ROUNDDOWN((uintptr_t)b, PAGE_SIZE)) {
 		cur->units += b->units;
 		cur->next = b->next;
+        b = cur;
 	} else
 		cur->next = b;
 
-	slobfree = cur;
-
-	spin_unlock_irqrestore(&slob_lock, flags);
+    // Return a completely free backing page to the physical allocator.
+    // The initial insertion of a new backing page (size == PAGE_SIZE)
+    // must remain available for the pending allocation.
+    if (size != PAGE_SIZE && b != &arena &&
+        ((uintptr_t)b % PAGE_SIZE) == 0 &&
+        b->units == PAGE_SIZE / SLOB_UNIT) {
+        slob_t *prev = &arena;
+        while (prev->next != b) prev = prev->next;
+        prev->next = b->next;
+        slobfree = prev;
+        spin_unlock_irqrestore(&slob_lock, flags);
+        __slob_free_pages((unsigned long)b, 0);
+        return;
+    }
+    slobfree = cur;
+    spin_unlock_irqrestore(&slob_lock, flags);
 }
 
 
@@ -199,7 +217,7 @@ kmalloc_init(void) {
 
 size_t
 slob_allocated(void) {
-  return 0;
+    return live_bytes;
 }
 
 size_t
@@ -207,12 +225,12 @@ kallocated(void) {
    return slob_allocated();
 }
 
-static int find_order(int size)
+static int find_order(size_t size)
 {
-	int order = 0;
-	for ( ; size > 4096 ; size >>=1)
-		order++;
-	return order;
+    int order = 0;
+    size_t n = (size - 1) / PAGE_SIZE + 1;
+    while (((size_t)1 << order) < n) ++order;
+    return order;
 }
 
 static void *__kmalloc(size_t size, gfp_t gfp)
@@ -248,7 +266,15 @@ static void *__kmalloc(size_t size, gfp_t gfp)
 void *
 kmalloc(size_t size)
 {
-  return __kmalloc(size, 0);
+    if (size == 0 || size > KMEMSIZE) return NULL;
+    void *block = __kmalloc(size, 0);
+    if (block != NULL) {
+        bool flag;
+        local_intr_save(flag);
+        live_bytes += ksize(block);
+        local_intr_restore(flag);
+    }
+    return block;
 }
 
 
@@ -259,6 +285,12 @@ void kfree(void *block)
 
 	if (!block)
 		return;
+    bool intr_flag;
+    local_intr_save(intr_flag);
+    size_t bytes = ksize(block);
+    assert(live_bytes >= bytes);
+    live_bytes -= bytes;
+    local_intr_restore(intr_flag);
 
 	if (!((unsigned long)block & (PAGE_SIZE-1))) {
 		/* might be on the big block list */

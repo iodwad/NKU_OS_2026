@@ -46,3 +46,8 @@ print_pgdir(void) {
     sys_pgdir();
 }
 
+
+int
+exec(const char *name, size_t len, const unsigned char *binary, size_t size) {
+    return sys_exec(name, len, binary, size);
+}
