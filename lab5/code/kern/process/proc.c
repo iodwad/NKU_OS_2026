@@ -172,20 +172,25 @@ get_proc_name(struct proc_struct *proc)
     return memcpy(name, proc->name, PROC_NAME_LEN);
 }
 
-// set_links - set the relation links of process
+// 把新进程加到两张表里。一张记录系统里的所有进程，
+// 另一张记录同一个父进程的所有孩子，父进程调用 wait 时会用到它。
 static void
 set_links(struct proc_struct *proc)
 {
-    // 把新 PCB 加入全局进程表，供调度器遍历。再把它插入父进程的子进程链表。
+    // 调度器从全局进程表里查找可以运行的进程。
     list_add(&proc_list, &(proc->list_link));
-    // 新创建的是最年轻的子进程，没有更年轻的兄弟。optr 接到原来的最新子进程。
+
+    // cptr 指向列表里的第一个孩子。假设父进程原来只有 A，现在新建 B。
+    // 先让 B 的 optr 指向 A，再让 A 的 yptr 指回 B，最后把 cptr 改成 B。
+    // if 里的等号先给 optr 赋值，再判断它是否为空。原来没有孩子时，
+    // optr 就是 NULL，会跳过给旧孩子设置指针的那一步。
     proc->yptr = NULL;
     if ((proc->optr = proc->parent->cptr) != NULL)
     {
         proc->optr->yptr = proc;
     }
-    // 让父进程的 cptr 指向新的链表头；只有正式登记进程后才增加全局进程数。
     proc->parent->cptr = proc;
+    // 进程正式加入链表后，才把总数加 1。
     nr_process++;
 }
 
@@ -393,24 +398,35 @@ put_pgdir(struct mm_struct *mm)
 }
 
 // LAB5 function3 (2412565): update copy_mm
-
+/*
+ * copy_mm 给子进程准备用户内存的管理信息，成功返回 0，失败返回负数。
+ *
+ * mm 是 struct mm_struct 类型的内存管理结构，里面主要看两项。
+ * mmap_list 记录程序可以用哪些地址范围、每段能读、写还是执行。
+ * 例如某一段是变量所在的数据区，程序可以读写这一段。
+ * pgdir 指向页表。程序访问某个地址时，CPU 用页表找到对应的实际内存。
+ */
 static int
 copy_mm(uint32_t clone_flags, struct proc_struct *proc) {
-    // copy_mm 决定新进程使用哪一个地址空间。它不同于 copy_thread，后者只负责执行现场。
+    // current 是父进程，proc 是正在创建的子进程。
+    // oldmm 指向父进程的 mm。局部变量 mm 先留着，下面选出要给子进程用的那份。
     struct mm_struct *mm, *oldmm = current->mm;
 
-    // 父进程没有用户 mm 时，alloc_proc() 已让子进程使用 boot_pgdir_pa；不必创建用户页表。
-    /* current is a kernel thread */
+    // oldmm 为 NULL 表示父进程没有用户程序的内存。alloc_proc 已经给
+    // 子进程填好了内核启动时的页表，这里可以直接返回成功。
     if (oldmm == NULL) {
         return 0;
     }
-    // CLONE_VM 表示共享整个 mm：同一个 VMA 链表、同一个根页表，修改映射对双方可见。
-    // 普通 fork 即使开启 COW，也有各自的 mm 和页表，只有数据物理页可能暂时共享。
+    // clone_flags 是创建选项。里面有 CLONE_VM 时，父子共用同一个 mm，
+    // 一方修改共享内存里的值，另一方也能看到。跳到 good_mm 登记这次使用。
     if (clone_flags & CLONE_VM) {
         mm = oldmm;
         goto good_mm;
     }
-    // 普通 fork：先创建独立 mm，再申请根页表；失败时还未把它挂到子进程上。
+
+    // 普通 fork 会给孩子建一份独立的 mm 和页表。此时孩子看到的内存内容
+    // 和父进程一样，之后一方改自己的变量，另一方看到的值保持原样。
+    // 比如父进程的 x 原来是 10，子进程把自己的 x 改成 20，父进程仍读到 10。
     int ret = -E_NO_MEM;
     if ((mm = mm_create()) == NULL) {
         goto bad_mm;
@@ -418,9 +434,14 @@ copy_mm(uint32_t clone_flags, struct proc_struct *proc) {
     if ((ret = setup_pgdir(mm)) != 0) {
         goto bad_pgdir_cleanup_mm;
     }
-    // 复制期间持有父 mm 的锁。dup_mmap() 逐 VMA 建立子进程的虚拟区间和页面映射。
+
+    // dup_mmap 按内存区间复制地址范围和权限，再处理每个区间里的页面。
+    // 例如数据区允许写，代码区允许执行。关闭写时复制（COW）时立即复制物理页，
+    // 开启时先共用页面，之后有一方写入时再分开。
+    // 复制期间给父进程的 mm 加锁，完成后再解锁。
     lock_mm(oldmm);
     {
+        // 第一个参数是复制到哪里，第二个参数是从哪里复制。
         ret = dup_mmap(mm, oldmm);
     }
     unlock_mm(oldmm);
@@ -429,41 +450,53 @@ copy_mm(uint32_t clone_flags, struct proc_struct *proc) {
         goto bad_dup_cleanup_mmap;
     }
 
-// 共享路径和复制路径在这里汇合。一个 PCB 持有 mm 就增加一次地址空间引用。
-// 注意 mm_count 统计共享整个地址空间的进程数，page_ref 统计物理页映射等引用，两者不是一回事。
 good_mm:
+    // proc->mm 是子进程保存这份指针的字段，在这里才把两者连上。
+    // mm_count_inc 把使用这份 mm 的进程数加 1。
+    // 退出时会减掉这次使用，等最后一个使用者离开才释放整份 mm。
+    // mm_count 数的是共用整份 mm 的进程。page_ref 数的是单个物理页的引用。
+    // mm->pgdir 是内核访问页表用的虚拟地址。PADDR 把它转换成物理地址，
+    // 存入 proc->pgdir，切换进程时用它加载子进程的页表。
     mm_count_inc(mm);
     proc->mm = mm;
-    // mm->pgdir 是供内核访问的虚拟地址，PCB 中的 pgdir 是供 lsatp() 使用的物理地址。
     proc->pgdir = PADDR(mm->pgdir);
     return 0;
-// 按实际已申请资源回滚：先解除已建立的用户映射和空的下级页表，再释放根页表、VMA 与 mm。
-// COW 复制中若部分父 PTE 已被降为只读，失败不一定立即恢复父 PTE；独占页下次写时可直接恢复。
 bad_dup_cleanup_mmap:
+    // 如果复制做到一半失败，从这里清掉已建立的页面映射和下级页表，
+    // 再释放根页表。COW 若已把父进程的页改成写保护，可以先保留该状态。
+    // 如果这张物理页只剩父进程在用，下次写入时会原地恢复写权限。
     exit_mmap(mm);
     put_pgdir(mm);
 bad_pgdir_cleanup_mm:
+    // 如果根页表一开始就申请失败，直接从这里释放 mm。
     mm_destroy(mm);
 bad_mm:
     return ret;
 }
 
 // LAB5 function3 (2412565): child execution context
+// 准备子进程第一次运行时需要的寄存器值。
+// tf 是保存寄存器的一份记录，里面有下次从哪条指令开始执行等信息。
 static void
 copy_thread(struct proc_struct *proc, uintptr_t esp, struct trapframe *tf) {
-    // 在新进程的内核栈顶留出 Trap Frame，并复制创建时准备的现场。
+    // KSTACKSIZE 是内核栈的总大小。用起始地址加上大小找到栈顶，再往回
+    // 留出一份 trapframe 的位置。*proc->tf = *tf 会把整份寄存器记录复制过去。
+    // 对用户 fork，记录里的 epc 已经指向系统调用指令的下一条指令。
     proc->tf = (struct trapframe *)(proc->kstack + KSTACKSIZE) - 1;
     *(proc->tf) = *tf;
 
-    // Set a0 to 0 so a child process knows it's just forked
-    // 子进程的返回值必须是 0。父进程的返回值由 syscall() 写为 do_fork() 返回的子 PID。
-    // 父子的 epc 都继承已经跳过 ecall 的返回地址，所以子进程不会再执行一次 fork 的 ecall。
+    // a0 用来传递返回值。这里改的是孩子那份记录，所以它看到 fork() 返回 0。
+    // 父进程有自己的记录，系统调用分发器会把孩子的 PID 填进父进程的 a0。
     proc->tf->gpr.a0 = 0;
-    // kernel_thread() 传入 esp=0，首次恢复 sp 时使用新内核栈上的地址。
+    // sp 是栈指针，指向当前使用的栈位置。用户子进程沿用传入的用户 sp，
+    // 这样返回用户态后能接着执行原来的函数。创建内核线程时传入 0，
+    // 它会从保存的寄存器记录下方开始使用自己的内核栈。
     proc->tf->gpr.sp = (esp == 0) ? (uintptr_t)proc->tf : esp;
 
-    // context 用于第一次 switch_to()，ra 指向 forkret，sp 指向子进程内核栈上的 Trap Frame。
-    // forkret -> forkrets -> __trapret -> RESTORE_ALL -> sret，与普通异常返回共用恢复路径。
+    // context 是内核切换进程时使用的记录。context.ra 填 forkret，
+    // 让孩子第一次被选中时先执行 forkret。context.sp 是这时用的内核栈位置。
+    // forkret 再按 trapframe 里的值恢复寄存器，继续执行保存的位置。
+    // 具体会经过 forkrets、__trapret 和 RESTORE_ALL，最后执行 sret。
     proc->context.ra = (uintptr_t)forkret;
     proc->context.sp = (uintptr_t)(proc->tf);
 }
@@ -524,98 +557,83 @@ copy_thread(struct proc_struct *proc, uintptr_t esp, struct trapframe *tf) {
 
 
 
-// do_fork 是创建内核线程与用户子进程的公共入口。调用者准备 clone_flags、初始栈和 trapframe。
-// 顺序：申请 PCB -> 分配内核栈 -> 复制/共享 mm -> 构造现场 -> 登记 PID 和亲属关系 -> 唤醒。
-// 在前四步失败时不应让未完成初始化的进程出现在调度器中。
 // LAB5 function3 (2412565): process duplication
+/*
+ * 根据当前进程创建一个子进程。先准备它用的内存和寄存器，
+ * 再把它加到进程表里，让调度器之后可以选它运行。
+ *
+ * 用户程序调用 fork() 后，内核里的 sys_fork 会调用这个函数。
+ * clone_flags 是创建选项，stack 是传入的栈指针，tf 保存进入内核时的寄存器。
+ * 创建内核线程也会走这个函数，由 kernel_thread 传入初始寄存器和栈参数。
+ *
+ * 例如父进程创建了 PID 为 5 的孩子，父进程的 fork() 返回 5，孩子看到返回 0。
+ * Lab5 沿用 Lab4 的创建流程，并补上用户内存复制和父子关系登记。
+ */
 int
 do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf) {
     int ret = -E_NO_FREE_PROC;
     struct proc_struct *proc;
-    // 进程数已经达到上限时直接失败，避免分配新的 PCB。
+    // nr_process 是目前的进程数。达到 MAX_PROCESS 时，直接跳到 fork_out，
+    // 把上面已经放进 ret 的错误码返回给调用者。此时还没申请任何资源。
     if (nr_process >= MAX_PROCESS) {
         goto fork_out;
     }
     ret = -E_NO_MEM;
-    //LAB4 YOUR CODE
-    /*
-     * Some Useful MACROs, Functions and DEFINEs, you can use them in below implementation.
-     * MACROs or Functions:
-     *   alloc_proc:   create a proc struct and init fields (lab4:exercise1)
-     *   setup_kstack: alloc pages with size KSTACKPAGE as process kernel stack
-     *   copy_mm:      process "proc" duplicate OR share process "current"'s mm according clone_flags
-     *                 if clone_flags & CLONE_VM, then "share" ; else "duplicate"
-     *   copy_thread:  setup the trapframe on the  process's kernel stack top and
-     *                 setup the kernel entry point and stack of process
-     *   hash_proc:    add proc into proc hash_list
-     *   get_pid:      alloc a unique pid for process
-     *   wakeup_proc:  set proc->state = PROC_RUNNABLE
-     * VARIABLES:
-     *   proc_list:    the process set's list
-     *   nr_process:   the number of process set
-     */
-
-    //    1. call alloc_proc to allocate a proc_struct
-    //    2. call setup_kstack to allocate a kernel stack for child process
-    //    3. call copy_mm to dup OR share mm according clone_flag
-    //    4. call copy_thread to setup tf & context in proc_struct
-    //    5. insert proc_struct into hash_list && proc_list
-    //    6. call wakeup_proc to make the new child process RUNNABLE
-    //    7. set ret vaule using child proc's pid
-
-    //LAB5 (update LAB4 steps)
-   /* Some Functions
-    *    set_links:  set the relation links of process.  ALSO SEE: remove_links:  lean the relation links of process 
-    *    -------------------
-    *    update step 1: set child proc's parent to current process, make sure current process's wait_state is 0
-    *    update step 5: insert proc_struct into hash_list && proc_list, set the relation links of process
-    */
-    // 1. 分配初始化后的 PCB，此时 state=PROC_UNINIT，尚未被调度。
+    // PCB 是保存进程信息的结构体，里面有 PID、运行状态、父进程等字段。
+    // alloc_proc 先建好这个结构体，此时子进程还不能运行。
+    // 申请失败返回 NULL，然后通过 fork_out 返回内存不足的错误。
     if ((proc = alloc_proc()) == NULL) {
         goto fork_out;
     }
 
-    // Lab5 新增父子关系：父进程随后可通过 waitpid() 等待这个子进程；父退出时还要接管孤儿。
-    // 当前进程正在执行 fork，不能同时处于等待子进程的睡眠状态。
-    proc->parent = current; //change in lab5, hint: why a process need to know who's its parent?
+    // current 是现在正在运行的进程，也就是孩子的父进程。
+    // assert 检查这个正在运行的父进程没有处于等待状态。
+    proc->parent = current;
     assert(current->wait_state == 0);
 
-    // 2. 每个进程都需要自己的内核栈，即使是共享用户 mm 的线程也不例外。
-    // 申请失败时只需释放前一步创建的 PCB。
+    // 给孩子分配自己的内核栈。用户栈是用户程序调用函数时用的，
+    // 内核栈是进程进入内核处理系统调用或异常时用的。父子各有自己的内核栈。
     if (setup_kstack(proc) != 0) {
         goto bad_fork_cleanup_proc;
     }
-    // 3. 准备地址空间。普通 fork 根据 LAB5_COW 选择直接复制物理页或写时复制。
-    // copy_mm 已清理自身失败过程中分配的 mm，do_fork 只需继续回收内核栈与 PCB。
+    // 决定孩子能访问哪些内存，以及这些内存是否需要跟父进程共享。
+    // copy_mm 返回 0 表示成功。如果失败，ret 保留它返回的具体错误码。
     if ((ret = copy_mm(clone_flags, proc)) != 0) {
         goto bad_fork_cleanup_kstack;
     }
-    // 4. 在子进程独立内核栈上构造 Trap Frame 和 context，保证以后能够第一次运行。
+    // 给孩子准备第一次运行用的寄存器，包括 fork() 的返回值 0。
     copy_thread(proc, stack, tf);
 
+    // 资料都准备好后，暂时关闭中断，防止登记做了一半就被打断。
+    // get_pid 分一个没被使用的进程编号。
+    // hash_proc 把进程登记到按 PID 查找的表中，例如 kill(pid) 会用它来找进程。
+    // set_links 把孩子登记到系统进程表和父进程的孩子列表。
     bool intr_flag;
     local_intr_save(intr_flag);
     {
-        // 5. 在关中断的临界区分配唯一 PID、插入哈希表和全局/亲属链表。
-        // 本实验为单核，防止中断引起调度而观察到只登记了一半的进程。
         proc->pid = get_pid();
         hash_proc(proc);
-        set_links(proc); //change in lab5, hint: why we need process list based on hash(pid)?
+        set_links(proc);
     }
+    // PID 和两张表都更新完成后，把中断恢复到刚才保存的状态。
     local_intr_restore(intr_flag);
 
-    // 6. 所有必要资源和管理关系均已建立，才将子进程置为 PROC_RUNNABLE。
-    // 7. 向父进程返回子 PID。子进程的 0 由 copy_thread() 预先写入，二者不会共用同一个返回现场。
+    // 把孩子标记成 PROC_RUNNABLE。它从此可以被调度器选中，
+    // 实际什么时候运行由调度器决定。
     wakeup_proc(proc);
 
+    // 把孩子的编号返回给调用 fork() 的父进程。fork_out 是成功和失败
+    // 共用的出口，ret 为正数时是孩子的 PID，为负数时是错误码。
     ret = proc->pid;
 fork_out:
     return ret;
 
-// 失败路径按申请的逆序回收；PCB 尚未登记时不需要修改 PID 哈希表或进程数。
 bad_fork_cleanup_kstack:
+    // copy_mm 失败时会清理自己分配的内存。走到这里说明内核栈申请成功过，
+    // 所以先释放它，再顺着下面的代码释放 PCB。
     put_kstack(proc);
 bad_fork_cleanup_proc:
+    // 如果内核栈申请失败，就直接跳到这个标签，只释放已申请成功的 PCB。
     kfree(proc);
     goto fork_out;
 }
