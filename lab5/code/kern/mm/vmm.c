@@ -412,6 +412,30 @@ user_mem_check(struct mm_struct *mm, uintptr_t addr, size_t len, bool write) {
 }
 
 volatile unsigned int pgfault_num=0;
+// LAB5 Challenge (2412565): validate the current mapping, not a stale snapshot.
+// Called with local interrupts disabled; this lab runs on one hart.
+static pte_t *
+cow_write_pte(struct mm_struct *mm, uintptr_t addr) {
+    struct vma_struct *vma = find_vma(mm, addr);
+    pte_t *ptep = get_pte(mm->pgdir, addr, 0);
+    if (vma == NULL || addr < vma->vm_start || addr >= vma->vm_end ||
+        !(vma->vm_flags & VM_WRITE) || ptep == NULL ||
+        (*ptep & (PTE_V|PTE_U|PTE_COW|PTE_W|PTE_R)) !=
+        (PTE_V|PTE_U|PTE_COW|PTE_R)) return NULL;
+    if (page_ref(pte2page(*ptep)) <= 0) return NULL;
+    return ptep;
+}
+
+// 提交前重新查询 VMA 与 PTE，并核对物理页身份和权限。
+// 检查及提交均在同一个单核临界区内。失败时由调用者释放尚未映射的新页。
+static int
+cow_commit_copy(struct mm_struct *mm, uintptr_t addr, pte_t expected,
+                struct Page *newpage) {
+    pte_t *ptep = cow_write_pte(mm, addr);
+    if (ptep == NULL || *ptep != expected) return -E_INVAL;
+    return page_insert(mm->pgdir, newpage, addr, (expected & PTE_USER) | PTE_W);
+}
+
 // COW 状态转换：私有可写 -> fork 共享只读并标记 COW -> 写缺页。
 // 若 page_ref>1，复制新页并替换写入方映射；若 page_ref==1，原地恢复 W。
 // 真正的只读页没有 PTE_COW，也没有合法 VMA 写权限，不能借缺页变为可写。
@@ -423,14 +447,8 @@ cow_resolve_write(struct mm_struct *mm, uintptr_t addr, bool force_oom) {
     // force_oom 是自检用的分配失败开关，正常缺页传 0。
     local_intr_save(flag);
     int ret = -E_INVAL;
-    struct vma_struct *vma = find_vma(mm, addr);
-    pte_t *ptep = get_pte(mm->pgdir, addr, 0);
-    // 必须同时满足：地址属于可写 VMA，PTE 有效、用户可访问、带 COW、可读且当前不可写。
-    // 不能仅凭 PTE_W=0 就将真正的只读页恢复为可写。
-    if (vma == NULL || addr < vma->vm_start || addr >= vma->vm_end ||
-        !(vma->vm_flags & VM_WRITE) || ptep == NULL ||
-        (*ptep & (PTE_V|PTE_U|PTE_COW|PTE_W|PTE_R)) !=
-        (PTE_V|PTE_U|PTE_COW|PTE_R)) goto out;
+    pte_t *ptep = cow_write_pte(mm, addr);
+    if (ptep == NULL) goto out;
     // 保存检查过的旧 PTE，取得源物理页。有效映射必须持有至少一个物理页引用。
     pte_t old = *ptep;
     struct Page *page = pte2page(old);
@@ -451,9 +469,8 @@ cow_resolve_write(struct mm_struct *mm, uintptr_t addr, bool force_oom) {
     // Revalidate before replacing; failure preserves old content and mapping.
     // 提交之前再次确认旧映射仍是之前检查的 PTE，若不一致就释放新页并放弃此次更新。
     // 单核关中断与再次校验体现了状态检查和提交一致性的设计思路；多核仍需要锁和跨核 TLB 同步。
-    if (*ptep != old) { free_page(newpage); goto out; }
-    // 新映射继承用户权限并恢复 W，不再保留 PTE_COW。page_insert 增加新页引用、减少旧页引用并刷新 TLB。
-    ret = page_insert(mm->pgdir, newpage, addr, (old & PTE_USER) | PTE_W);
+    // 新映射继承用户权限并恢复 W，不再保留 PTE_COW。page_insert 管理引用和 TLB。
+    ret = cow_commit_copy(mm, addr, old, newpage);
     if (ret != 0) free_page(newpage);
 // 所有正常或错误路径都经 out 恢复进入临界区前的中断状态。
 out:
@@ -505,6 +522,72 @@ do_pgfault(struct mm_struct *mm, uint_t error_code, uintptr_t addr) {
     }
     return -E_INVAL;
 }
+
+#if LAB5_COW
+// LAB5 Challenge (2412565): deterministic stale-mapping regression.
+// 只在 cow_selftest 的临时页表中模拟两个阶段之间的状态变化。
+// 不改变实际用户进程的映射，也不开放测试接口给用户程序。
+static void
+cow_stale_mapping_selftest(struct mm_struct *a, struct mm_struct *b,
+                           uintptr_t va) {
+    size_t initial = nr_free_pages();
+    bool flag;
+    local_intr_save(flag);
+    struct Page *first = alloc_page(), *replacement = alloc_page();
+    struct Page *candidate = alloc_page();
+    assert(first != NULL && replacement != NULL && candidate != NULL);
+    memset(page2kva(first), 0, PGSIZE);
+    memset(page2kva(replacement), 0, PGSIZE);
+    *(int *)page2kva(first) = 17;
+    *(int *)page2kva(replacement) = 59;
+
+    // T0: 两个独立的临时 mm 指向同一个 COW 页，第一次权限检查成立。
+    assert(page_insert(a->pgdir, first, va, PTE_U|PTE_R|PTE_COW) == 0);
+    assert(page_insert(b->pgdir, first, va, PTE_U|PTE_R|PTE_COW) == 0);
+    pte_t *p = cow_write_pte(a, va);
+    assert(p != NULL && page_ref(first) == 2);
+    pte_t snapshot = *p;
+    bool checked = p != NULL;
+    memcpy(page2kva(candidate), page2kva(first), PGSIZE);
+
+    // T1: 在测试页表中替换映射，模拟原检查结果过期。
+    // 新映射仍符合 COW 权限，所以只检查权限位不足以识别身份变化。
+    assert(page_insert(a->pgdir, replacement, va, PTE_U|PTE_R|PTE_COW) == 0);
+    pte_t live = *get_pte(a->pgdir, va, 0);
+    assert(checked && live != snapshot && cow_write_pte(a, va) != NULL);
+    // cached checked 仍为真，但真实提交函数必须拒绝旧快照。
+    assert(cow_commit_copy(a, va, snapshot, candidate) == -E_INVAL);
+    assert(*get_pte(a->pgdir, va, 0) == live);
+    assert(page_ref(first) == 1 && page_ref(replacement) == 1);
+    assert(page_ref(candidate) == 0);
+    assert(*(int *)page2kva(first) == 17 && *(int *)page2kva(replacement) == 59);
+
+    // T2: PTE 未变，但 VMA 逻辑写权限已撤销。提交前应重新检查 VMA。
+    struct vma_struct *vma = find_vma(a, va);
+    assert(vma != NULL && (vma->vm_flags & VM_WRITE));
+    uint32_t flags = vma->vm_flags;
+    vma->vm_flags &= ~VM_WRITE;
+    assert(*get_pte(a->pgdir, va, 0) == live);
+    assert(cow_commit_copy(a, va, live, candidate) == -E_INVAL);
+    assert(*get_pte(a->pgdir, va, 0) == live);
+    assert(*(int *)page2kva(replacement) == 59 && page_ref(replacement) == 1);
+    assert(page_ref(candidate) == 0);
+    vma->vm_flags = flags;
+
+    // T3: 映射撤销后，即使曾经检查成功也不得继续提交。
+    page_remove(a->pgdir, va);
+    assert(get_page(a->pgdir, va, NULL) == NULL);
+    assert(cow_commit_copy(a, va, live, candidate) == -E_INVAL);
+    assert(get_page(a->pgdir, va, NULL) == NULL && page_ref(candidate) == 0);
+    assert(page_ref(first) == 1 && *(int *)page2kva(first) == 17);
+    free_page(candidate);
+    exit_mmap(a);
+    exit_mmap(b);
+    assert(nr_free_pages() == initial);
+    local_intr_restore(flag);
+    cprintf("COW stale mapping selftest pass: replaced revoked unmapped reclaim\n");
+}
+#endif
 
 // 内核自检直接检查物理页身份、权限位、引用计数和空闲页数量，而不仅靠用户变量的结果判断。
 // 在同一次自检中对照 copy_range 的 share=0 立即复制与 share=1 共享，再覆盖多引用写分裂、独占优化、OOM 与只读拒绝。
@@ -589,6 +672,8 @@ cow_selftest(void) {
     assert((*get_pte(m[0].pgdir, va, 0) & (PTE_W|PTE_COW)) == PTE_W);
     // 最后撤销所有测试映射并释放根页表。空闲页总数必须恢复到自检前的初值。
     exit_mmap(&m[0]); exit_mmap(&m[1]);
+    // 在已经清空的临时页表上运行独立的映射一致性回归。
+    cow_stale_mapping_selftest(&m[0], &m[1], va);
     for (int i = 0; i < 3; ++i) free_page(roots[i]);
     assert(nr_free_pages() == initial);
     pgfault_num = saved_faults;

@@ -468,7 +468,7 @@ python3 tests/run_rv64.py --cow 1 --out /tmp/lab5-cow --timeout 25 cow_basic cow
 
 ## 六、扩展练习 Challenge：Copy-on-Write
 
-### 6.1 设计与状态转换
+### 6.1 Challenge 1：COW 设计与状态转换
 
 COW 的实现需要区分两类信息：VMA 记录该段是否允许用户写入，页表项记录 CPU 此刻能否直接写入。可以给原本可写、暂时受保护的映射设置软件标志 `COW`。原本只读的代码页则保留只读权限，写入时不能转为可写。
 
@@ -518,17 +518,51 @@ COW 的实现需要区分两类信息：VMA 记录该段是否允许用户写入
 
 五个用户测试均通过内存回收检查，运行时的内核 COW 自检也全部通过。
 
-### 6.3 Dirty COW 竞态风险与修复
+### 6.3 Challenge 2：Dirty COW 竞态错误模拟与修复
 
-Dirty COW（CVE-2016-5195）是 Linux 内存子系统中的 COW 竞态漏洞，它会错误地允许写入原本只读的内存映射。结合课程提供的 [Dirty COW FAQ](https://dirtycow.ninja/) 与 [Red Hat 安全公告](https://access.redhat.com/security/vulnerabilities/DirtyCow) 可以看出，写权限与映射所有权不能仅在早期检查一次，在真正提交页表修改前必须重新确认映射仍然有效。
+#### 6.3.1 问题分析
 
-由于本实验的 uCore 不具备 Linux 完整的文件映射和 GUP 机制，且运行于单核环境，因此采用独立的 COW 状态模型（`tests/cow_state_model.py`）分析映射状态变化，而没有直接复现 Linux 的 Dirty COW 漏洞。模型检查映射代际、VMA 写权限、COW 状态和有效引用数。只有这些条件均成立时才允许提交修改，对过时映射、只读页或零引用状态均返回拒绝结果。测试输出为：
+Dirty COW（CVE-2016-5195）是 Linux 内存子系统中的 COW 竞态漏洞。结合课程提供的 [Dirty COW FAQ](https://dirtycow.ninja/) 与 [Red Hat 安全公告](https://access.redhat.com/security/vulnerabilities/DirtyCow)，我们关注的是检查权限与实际提交映射之间的状态一致性。如果检查之后映射已被替换或撤销，原先的检查结果就不再能说明当前映射是否允许修改。
+
+uCore Lab5 不包含 Linux 完整的文件映射与 GUP 机制，也运行于单核环境。因此本实验在 uCore 内核中使用隔离的临时页表模拟检查与提交之间的状态变化，验证这一类错误及修复条件，而不直接复现 Linux 的 CVE。
+
+#### 6.3.2 内核级错误模拟
+
+在 `kern/mm/vmm.c` 中新增 `cow_stale_mapping_selftest()`，复用 COW 自检已经建立的两个独立临时地址空间。它们不挂入实际进程的 PCB，测试通过正常的页表管理接口改变临时映射，以确定的顺序模拟检查和提交之间的交错。
+
+测试首先让两个临时地址空间共享一个 COW 物理页，记录检查通过时的 PTE。随后改变映射状态，观察先前检查结果与提交时真实状态的差异。只使用旧检查结果会错误地认为请求仍然有效，因此实际提交时需要重新检查。
+
+| 模拟情形 | 状态变化 | 正确处理 |
+|---|---|---|
+| 映射被替换 | 虚拟地址不变，仍具有 COW 权限，但对应物理页已经变化 | 拒绝使用旧 PTE 的提交 |
+| 写权限被撤销 | PTE 不变，VMA 不再允许写入 | 拒绝提交，保留当前映射 |
+| 映射被移除 | 原 PTE 已失效 | 拒绝提交，不重新建立过时映射 |
+
+这些情形在真实的 uCore 页表上运行，比较修改前后的 PTE、物理页引用计数、页内数据和空闲物理页数量。错误路径仅模拟失效的检查结果，不对只读页执行非法写入。
+
+#### 6.3.3 修复方法
+
+将 COW 写缺页的权限检查统一到 `cow_write_pte()`。它重新查找当前 VMA 与 PTE，确认地址属于可写 VMA、页表项有效且具备用户访问和 COW 标志、当前无直接写权限，并检查物理页引用仍然存在。
+
+多引用写分裂完成页面复制后，由 `cow_commit_copy()` 再次调用上述检查，比较当前 PTE 与保存的 PTE。二者不一致时返回错误，调用者释放尚未映射的新页；检查通过后才使用 `page_insert()` 提交新映射。检查、复制与提交仍处于同一个关中断临界区。这样既不会使用已经变化的映射，也能保持原页面及其引用计数的正确性。
+
+独占 COW 页则在同一临界区内直接恢复写权限，无需复制。若将来扩展至多核，还需要适当的页表锁、物理页生命周期保护与跨核 TLB 同步，不能仅依靠本地关中断。
+
+#### 6.3.4 实测结果
+
+运行 `python3 tests/run_rv64.py --cow 1 --out /tmp/lab5-cow --timeout 35 hello` 可触发内核自检。测试脚本要求同时出现原 COW 自检、映射一致性自检及内存回收通过标记。
+
+实际 QEMU 串口输出如下：
 
 ~~~text
-COW state invariant pass: stale generation, readonly, no-live-ref rejected
+COW stale mapping selftest pass: replaced revoked unmapped reclaim
+COW page accounting: eager=4 shared=2 split=1 sole=0
+COW selftest pass: identity refs OOM readonly kernel-write reclaim
 ~~~
 
-在本实验的内核实现中，关中断后读取 PTE 并校验逻辑写权限和引用计数，完成页面复制后再次核对 PTE，再更新映射。内核自检覆盖只读写入拒绝、分配失败回滚、共享页写入隔离、独占页权限恢复和资源回收等情况。若扩展至多核环境，还需要引入适当的锁和跨核 TLB 同步机制。
+三种模拟情形均被拒绝，原映射和数据未被意外修改，未提交的新页及测试页表均得到回收。原有的 Python 状态模型（`tests/cow_state_model.py`）也通过测试。
+
+补充实现后的 COW 模式回归为 19/19，普通复制模式为 6/6，课程原有 `make grade` 再次取得 130/130。该实验完成了 uCore 单核环境下的确定性交错模拟和修复验证，未涉及真实 Linux 漏洞利用或多核竞态压力测试。
 
 ## 七、实验问题与总结
 
