@@ -1,0 +1,7 @@
+/obj/
+/bin/
+/.qemu.out
+/.gdb.in
+/.gdbinit
+/__pycache__/
+*.pyc
