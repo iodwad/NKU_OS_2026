@@ -31,6 +31,9 @@ HOSTCC		:= gcc
 HOSTCFLAGS	:= -Wall -O2
 
 GDB		:= $(GCCPREFIX)gdb
+ifeq ($(shell command -v $(GDB) 2>/dev/null),)
+GDB := gdb-multiarch
+endif
 
 CC		:= $(GCCPREFIX)gcc
 CFLAGS  := -mcmodel=medany -O2 -std=gnu99 -Wno-unused

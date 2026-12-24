@@ -5,6 +5,7 @@
 #include <pmm.h>
 #include <error.h>
 #include <sched.h>
+#include <challenge.h>
 #include <elf.h>
 #include <vmm.h>
 #include <trap.h>
@@ -154,6 +155,8 @@ alloc_proc(void) {
         skew_heap_init(&proc->lab6_run_pool);
         proc->lab6_stride = 0;
         proc->lab6_priority = 1;
+        proc->burst_hint = proc->cpu_ticks = 0;
+        proc->ready_since = proc->vruntime = 0;
     }
     // 分配成功时返回填写好的 PCB 指针，分配失败时返回 NULL。
     return proc;
@@ -1138,6 +1141,13 @@ init_main(void *arg) {
     size_t nr_free_pages_store = nr_free_pages();
     // 记下内核堆已分配的字节数，退出后用它检查 PCB 等堆对象是否归还。
     size_t kernel_allocated_store = kallocated();
+#ifdef CHALLENGE_BENCH
+    bench_run();
+    assert(nr_free_pages_store == nr_free_pages());
+    assert(kernel_allocated_store == kallocated());
+    cprintf("BENCH memory pass.\n");
+    sbi_shutdown();
+#endif
 
     // initproc（PID 1）创建过渡内核线程（PID 2），让它在 S 态执行 user_main()。
     int pid = kernel_thread(user_main, NULL, 0);

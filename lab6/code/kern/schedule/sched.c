@@ -5,6 +5,11 @@
 #include <stdio.h>
 #include <assert.h>
 #include <default_sched.h>
+#include <challenge.h>
+
+#ifndef LAB6_POLICY
+#define LAB6_POLICY stride_sched_class
+#endif
 
 // the list of timer
 static list_entry_t timer_list;
@@ -38,6 +43,10 @@ void sched_class_proc_tick(struct proc_struct *proc)
 {
     if (proc != idleproc)
     {
+        proc->cpu_ticks++;
+#ifdef CHALLENGE_BENCH
+        bench_tick();
+#endif
         sched_class->proc_tick(rq, proc);
     }
     else
@@ -48,11 +57,28 @@ void sched_class_proc_tick(struct proc_struct *proc)
 
 static struct run_queue __rq;
 
+#ifdef CHALLENGE_BENCH
+// Only the benchmark driver may change policy, with all workers reaped.
+void bench_select(struct sched_class *policy) {
+    assert(current == initproc && !rq->proc_num && !current->rq);
+    sched_class = policy;
+    sched_class->init(rq);
+    current->lab6_stride = current->vruntime = current->time_slice = 0;
+    current->need_resched = 0;
+}
+
+void bench_park(struct proc_struct *p) {
+    assert(p != current && p->rq == rq);
+    sched_class_dequeue(p);
+    p->state = PROC_SLEEPING;
+}
+#endif
+
 void sched_init(void)
 {
     list_init(&timer_list);
 
-    sched_class = &stride_sched_class;
+    sched_class = &LAB6_POLICY;
 
     rq = &__rq;
     rq->max_time_slice = MAX_TIME_SLICE;
@@ -110,6 +136,9 @@ void schedule(void)
     next->runs++;
     if (next != current)
     {
+#ifdef CHALLENGE_BENCH
+        bench_switch();
+#endif
         proc_run(next);
     }
     local_intr_restore(intr_flag);
